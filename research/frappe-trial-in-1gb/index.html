@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fit a Frappe trial in a 1 GB VM: memory notes</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6b6b70; --line: #e3e3e6; --bg: #fff; --mark: #fff4d6; --good: #1f7a3d; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #ececef; --muted: #a0a0a8; --line: #33333a; --bg: #141416; --mark: #3a3214; --good: #6fd08c; --bad: #ff8a80; } }
+  body { font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); max-width: 820px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { font-size: 1.7rem; line-height: 1.25; margin: 0 0 6px; }
+  h2 { font-size: 1.2rem; margin: 40px 0 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+  h3 { font-size: 1rem; margin: 24px 0 6px; }
+  p, li { max-width: 72ch; }
+  .meta { color: var(--muted); font-size: .9rem; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 8px; font-size: .92rem; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  code { font: .88em ui-monospace, SFMono-Regular, Menlo, monospace; background: color-mix(in srgb, var(--line) 55%, transparent); padding: 1px 4px; border-radius: 4px; }
+  .note { color: var(--muted); font-size: .88rem; }
+  .status { display: inline-block; font-size: .78rem; padding: 1px 8px; border: 1px solid var(--line); border-radius: 10px; }
+  .done { color: var(--good); border-color: var(--good); }
+  .open { color: var(--muted); }
+  .bar { height: 10px; background: var(--fg); opacity: .75; border-radius: 2px; }
+  mark { background: var(--mark); color: inherit; padding: 0 2px; }
+</style>
+</head>
+<body>
+<h1>Fit a Frappe trial in a 1 GB VM</h1>
+<p class="meta">Overnight measurements, 4 December 2026. This page changes during the night. Last update: <span id="updated">05:35 IST</span>.</p>
+
+<h2>Situation</h2>
+<p>A trial runs one Frappe site on a small VM. The VM has 1 GB of memory, but Linux shows only 956 MB. It has 1 vCPU and 1 GB of swap. Pilot runs the bench in lite mode: one Python process (the runner) serves web requests and background jobs. The bench also runs MariaDB, two Redis servers, nginx, the Pilot admin and the Frappe flow server.</p>
+<p>The test site has Frappe (develop), ERPNext, Helpdesk, Insights, Builder, India Compliance and Telephony. The goal: the trial must fit in 1 GB with little swap, and no task or request may fail.</p>
+
+<h2>Memory at the start</h2>
+<p>I measured after a fixed workload. The workload is 97 requests through the runner: for 30 doctypes, the form metadata, a list of 20 rows and a count, then a few Desk pages. PSS is the memory a process uses, with shared pages split between the processes that share them.</p>
+<table>
+  <tr><th>Process</th><th class="n">In RAM (PSS)</th><th class="n">In swap</th><th class="n">Total</th></tr>
+  <tr><td>MariaDB</td><td class="n">316 MB</td><td class="n">0 MB</td><td class="n">316 MB</td></tr>
+  <tr><td>Frappe runner (web and jobs)</td><td class="n">133 MB</td><td class="n">179 MB</td><td class="n">312 MB</td></tr>
+  <tr><td>Flow server, after its first chat</td><td class="n">7 MB</td><td class="n">262 MB</td><td class="n">~270 MB</td></tr>
+  <tr><td>Pilot admin (gunicorn)</td><td class="n">11 MB</td><td class="n">57 MB</td><td class="n">~70 MB</td></tr>
+  <tr><td>Pilot monitoring</td><td class="n">15 MB</td><td class="n">18 MB</td><td class="n">33 MB</td></tr>
+  <tr><td>Redis (two servers)</td><td class="n">15 MB</td><td class="n">4 MB</td><td class="n">19 MB</td></tr>
+</table>
+<p>The VM used 743 MB of RAM and <mark>521 MB of swap</mark>. The working set did not fit. The kernel moved idle pages to swap, and the next request that needed them was slow.</p>
+
+<h2>1. MariaDB <span class="status done">changed in Pilot</span></h2>
+<p>Pilot sizes MariaDB from the host memory. It has a small profile: a 64 MB buffer pool, an 8 MB key buffer, an 8 MB Aria page cache and 20 connections. Pilot used that profile only below 800 MB. A 1 GB VM shows 956 MB, so it got the normal profile: 128 MB, 32 MB, 32 MB and 50 connections.</p>
+<table>
+  <tr><th>Profile on the 1 GB VM</th><th class="n">MariaDB PSS</th><th class="n">MariaDB Memory_used</th><th class="n">Workload time</th><th class="n">Failed requests</th></tr>
+  <tr><td>Normal (before)</td><td class="n">316 MB</td><td class="n">344 MB</td><td class="n">12.7 s</td><td class="n">0</td></tr>
+  <tr><td>Small (after)</td><td class="n">148 MB</td><td class="n">164 MB</td><td class="n">10.6 s</td><td class="n">0</td></tr>
+</table>
+<p>The small profile saves <mark>168 MB</mark>. The database of the test site is 73 MB. When warm, the 64 MB pool read nothing from disk during the workload, and 25 MB of it stayed free. The change moves the limit from 800 MB to 1024 MB. Hosts with 2 GB or more do not change.</p>
+<p class="note">Limit: Pilot sizes MariaDB again only when the host memory changes. A VM that already exists keeps its old profile. New VMs and new images get the small profile.</p>
+
+<h2>2. Flow server <span class="status open">measured, proposal</span></h2>
+<p>The flow server is Frappe's AI agent daemon. Before a site uses it, it is small. After the first chat, it loads <code>litellm</code>, a library that talks to many model providers.</p>
+<p>To activate it without a paid key, I added a Flow model that points to a local mock of the OpenAI API. The mock answers at once, so the time below is the daemon's own time.</p>
+<table>
+  <tr><th>State of the flow server</th><th class="n">Memory</th></tr>
+  <tr><td>Started, no chat yet</td><td class="n">~80 MB (peak)</td></tr>
+  <tr><td>Flow app imported, without litellm (laptop)</td><td class="n">63 MB RSS</td></tr>
+  <tr><td>Flow app and litellm imported (laptop)</td><td class="n">236 MB RSS</td></tr>
+  <tr><td>After one chat on the VM</td><td class="n">~270 MB</td></tr>
+</table>
+<p>litellm alone adds <mark>about 173 MB</mark> and 2,142 Python modules. Its import takes 1.4 s on a fast laptop. On the VM, the first session took 15 s to start, and the first message failed with <code>flow server unreachable: ReadTimeout</code>. The second try worked: 20 s for the session and 10 s for the message.</p>
+<p>Flow uses only a few litellm functions: <code>acompletion</code>, <code>model_cost</code>, <code>get_model_info</code>, <code>stream_chunk_builder</code> and <code>get_llm_provider</code>. On Frappe Cloud, models come through one gateway (Grove). Grove sends Anthropic models in Anthropic's format and other models in OpenAI's format.</p>
+<h3>Options</h3>
+<ul>
+  <li><b>Direct client for the gateway.</b> Talk to Grove with <code>httpx</code> in the OpenAI and Anthropic formats, and load litellm only for other providers. Saves about 170 MB when Flow is in use. It is a change in the Frappe flow harness, with streaming, tool calls and errors to cover.</li>
+  <li><b>Start on demand, stop when idle.</b> systemd starts the daemon on the first connection to its socket, and the daemon exits after some idle minutes. An idle trial then uses 0 MB for Flow. The cost is a cold start of 15 to 20 s on 1 vCPU. It needs a small harness change (accept the socket from systemd and exit when idle) and a socket unit in Pilot.</li>
+</ul>
+
+<h2>3. Frappe, ERPNext and HRMS in one worker <span class="status open">in progress</span></h2>
+<p>I profiled one worker on a laptop bench (Frappe 16, ERPNext, HRMS, India Compliance). The worker connected to the site, built the Desk boot, and then loaded the form and a list for 30 doctypes.</p>
+<table>
+  <tr><th>Step</th><th class="n">RSS</th><th class="n">Added</th><th class="n">Python modules</th></tr>
+  <tr><td>Python</td><td class="n">14 MB</td><td class="n"></td><td class="n">64</td></tr>
+  <tr><td><code>import frappe</code></td><td class="n">50 MB</td><td class="n">+36 MB</td><td class="n">518</td></tr>
+  <tr><td>Connect to the site</td><td class="n">56 MB</td><td class="n">+6 MB</td><td class="n">551</td></tr>
+  <tr><td>Desk boot</td><td class="n">138 MB</td><td class="n">+82 MB</td><td class="n">1,571</td></tr>
+  <tr><td>30 forms and lists</td><td class="n">190 MB</td><td class="n">+52 MB</td><td class="n">1,819</td></tr>
+</table>
+<p>The largest live item is module code, not data: about 55 MB of the 107 MB that Python tracks. Frappe's doctype metadata is 9 MB. So the number of modules that the Desk boot imports matters most. The boot imports about 1,000 modules. Many are libraries that the boot does not use:</p>
+<table>
+  <tr><th>Package</th><th>Who imports it during the boot</th><th class="n">Cost in a worker</th></tr>
+  <tr><td>India Compliance GST utils</td><td>The Jinja setup (for the print CSS) and India Compliance's boot hooks</td><td class="n">+28 MB, 436 modules</td></tr>
+  <tr><td><code>requests</code></td><td><code>erpnext/setup/utils.py</code> at module level, through <code>transaction_base</code></td><td class="n">+8 MB, 196 modules</td></tr>
+  <tr><td><code>pydantic</code></td><td><code>frappe/integrations/utils.py</code> through <code>safe_exec</code></td><td class="n">+3.7 MB</td></tr>
+  <tr><td><code>Crypto</code></td><td>India Compliance GST API classes</td><td class="n">+3.5 MB</td></tr>
+  <tr><td><code>chardet</code></td><td>With <code>requests</code></td><td class="n">+2.7 MB</td></tr>
+  <tr><td><code>PIL</code></td><td>India Compliance Jinja utils</td><td class="n">+2.5 MB</td></tr>
+  <tr><td><code>jinja2</code></td><td><code>boot.load_print_css</code> renders the print style at each boot</td><td class="n">+2.3 MB</td></tr>
+  <tr><td><code>frappe.commands</code> (click)</td><td>Studio app → <code>bundler</code></td><td class="n">+2.2 MB</td></tr>
+  <tr><td><code>passlib</code></td><td><code>frappe.boot</code> → setup wizard → <code>utils.password</code></td><td class="n">+1.2 MB</td></tr>
+</table>
+<p class="note">Costs are RSS growth after <code>frappe.init</code> and <code>connect</code>, one fresh process per package. Packages share some modules, so the numbers do not add up exactly.</p>
+<p>Two ideas that did not help much: skipping the print CSS at boot saves only 8.6 MB, because India Compliance's boot hooks load the same modules. Running Python with <code>-OO</code> (no docstrings) saves only 6 MB of 190 MB, and it removes <code>assert</code> statements, so it is not safe.</p>
+
+<h2>Still running</h2>
+<ul>
+  <li>Install more marketplace apps on the VM (CRM, HRMS, Wiki, Gameplan, Print Designer), and record each task result, swap and OOM kills.</li>
+  <li>Cost per app in one worker: sites with Frappe only, then with ERPNext, then with HRMS.</li>
+  <li>Cold start time of the flow server on the VM.</li>
+</ul>
+</body>
+</html>
