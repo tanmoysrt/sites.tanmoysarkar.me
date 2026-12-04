@@ -28,11 +28,32 @@
 </head>
 <body>
 <h1>Fit a Frappe trial in a 1 GB VM</h1>
-<p class="meta">Overnight measurements, 4 December 2026. This page changes during the night. Last update: <span id="updated">05:35 IST</span>.</p>
+<p class="meta">Overnight measurements, 4 December 2026. This page changes during the night. Last update: <span id="updated">06:25 IST</span>.</p>
 
 <h2>Situation</h2>
 <p>A trial runs one Frappe site on a small VM. The VM has 1 GB of memory, but Linux shows only 956 MB. It has 1 vCPU and 1 GB of swap. Pilot runs the bench in lite mode: one Python process (the runner) serves web requests and background jobs. The bench also runs MariaDB, two Redis servers, nginx, the Pilot admin and the Frappe flow server.</p>
 <p>The test site has Frappe (develop), ERPNext, Helpdesk, Insights, Builder, India Compliance and Telephony. The goal: the trial must fit in 1 GB with little swap, and no task or request may fail.</p>
+
+<h2>Results so far</h2>
+<p>Each change below is on a local branch. Nothing is pushed. Each was measured on the 1 GB test VM or on a laptop bench, and the tests near each change pass.</p>
+<table>
+  <tr><th>Change</th><th>Where</th><th>Effect, measured</th></tr>
+  <tr><td>Small MariaDB profile on 1 GB VMs</td><td>Pilot</td><td>MariaDB PSS 316 → 148 MB. Workload 12.7 → 10.6 s, 0 failures.</td></tr>
+  <tr><td>Flow talks to OpenAI-compatible gateways over plain HTTP, without litellm</td><td>Frappe flow harness</td><td>Flow server after a chat 208–218 → 80 MB. First message 2.7 s; before, it failed with a timeout. Request bodies and events are the same as with litellm in 4 test cases.</td></tr>
+  <tr><td>Find a model's provider without litellm in the web worker</td><td>Frappe</td><td>The worker no longer loads litellm (~170 MB) for a session with its own provider key. That import took 15–20 s on the VM, 154 s under load.</td></tr>
+  <tr><td>Start the flow server on the first request, stop it after 10 idle minutes</td><td>Pilot and Frappe</td><td>An idle site holds 0 MB for Flow. On the VM the server stopped by itself and the socket stayed. On a laptop the next request started it again in 0.34 s.</td></tr>
+  <tr><td>Load server-script, print, spreadsheet and CLI code only when used</td><td>Frappe</td><td>Worker with ERPNext and HRMS: 157 → 141 MB after the Desk boot, 189 → 175 MB after 30 forms. 149 fewer modules.</td></tr>
+  <tr><td>Read images with OCR in a child process</td><td>Frappe</td><td>The worker stays at its size after OCR. Before, it kept about 157 MB until it restarted.</td></tr>
+  <tr><td>Let a build's Node heap use the swap that its memory limit allows</td><td>Pilot</td><td>The Wiki install failed with "JavaScript heap out of memory" at a 146 MB heap. The retry runs with a 606 MB heap.</td></tr>
+</table>
+
+<h3>Failures found on the VM</h3>
+<ul>
+  <li>The first Flow message failed with <code>ReadTimeout</code>: the server imported litellm inside that request, and the site waits only 15 s.</li>
+  <li>The Wiki install failed: no prebuilt assets for its commit, and the source build ran out of Node heap. Fixed in Pilot (last row above). The retry is running.</li>
+  <li>HRMS rebuilt all 6 Frappe page islands on the VM, because it adds 2 islands. That step took 2 minutes, and swap peaked at 946 of 1,023 MB.</li>
+  <li>No OOM kill so far. Installed and passed: CRM, HRMS, Gameplan, Helpdesk, Insights, Builder, ERPNext.</li>
+</ul>
 
 <h2>Memory at the start</h2>
 <p>I measured after a fixed workload. The workload is 97 requests through the runner: for 30 doctypes, the form metadata, a list of 20 rows and a count, then a few Desk pages. PSS is the memory a process uses, with shared pages split between the processes that share them.</p>
@@ -57,7 +78,7 @@
 <p>The small profile saves <mark>168 MB</mark>. The database of the test site is 73 MB. When warm, the 64 MB pool read nothing from disk during the workload, and 25 MB of it stayed free. The change moves the limit from 800 MB to 1024 MB. Hosts with 2 GB or more do not change.</p>
 <p class="note">Limit: Pilot sizes MariaDB again only when the host memory changes. A VM that already exists keeps its old profile. New VMs and new images get the small profile.</p>
 
-<h2>2. Flow server <span class="status open">measured, proposal</span></h2>
+<h2>2. Flow server <span class="status done">changed in Frappe</span></h2>
 <p>The flow server is Frappe's AI agent daemon. Before a site uses it, it is small. After the first chat, it loads <code>litellm</code>, a library that talks to many model providers.</p>
 <p>To activate it without a paid key, I added a Flow model that points to a local mock of the OpenAI API. The mock answers at once, so the time below is the daemon's own time.</p>
 <table>
@@ -69,7 +90,7 @@
 </table>
 <p>litellm alone adds <mark>about 173 MB</mark> and 2,142 Python modules. Its import takes 1.4 s on a fast laptop. On the VM, the first session took 15 s to start, and the first message failed with <code>flow server unreachable: ReadTimeout</code>. The second try worked: 20 s for the session and 10 s for the message.</p>
 <p>Flow uses only a few litellm functions: <code>acompletion</code>, <code>model_cost</code>, <code>get_model_info</code>, <code>stream_chunk_builder</code> and <code>get_llm_provider</code>. On Frappe Cloud, models come through one gateway (Grove). Grove sends Anthropic models in Anthropic's format and other models in OpenAI's format.</p>
-<h3>Options</h3>
+<h3>Options (both are now built, see the results above)</h3>
 <ul>
   <li><b>Direct client for the gateway.</b> Talk to Grove with <code>httpx</code> in the OpenAI and Anthropic formats, and load litellm only for other providers. Saves about 170 MB when Flow is in use. It is a change in the Frappe flow harness, with streaming, tool calls and errors to cover.</li>
   <li><b>Start on demand, stop when idle.</b> systemd starts the daemon on the first connection to its socket, and the daemon exits after some idle minutes. An idle trial then uses 0 MB for Flow. The cost is a cold start of 15 to 20 s on 1 vCPU. It needs a small harness change (accept the socket from systemd and exit when idle) and a socket unit in Pilot.</li>
@@ -103,9 +124,8 @@
 
 <h2>Still running</h2>
 <ul>
-  <li>Install more marketplace apps on the VM (CRM, HRMS, Wiki, Gameplan, Print Designer), and record each task result, swap and OOM kills.</li>
-  <li>Cost per app in one worker: sites with Frappe only, then with ERPNext, then with HRMS.</li>
-  <li>Cold start time of the flow server on the VM.</li>
+  <li>Wiki install again with the Node heap fix, then LMS, Payments, Lending and Education.</li>
+  <li>The full set of numbers on the VM with all patches, after the installs finish.</li>
 </ul>
 </body>
 </html>
