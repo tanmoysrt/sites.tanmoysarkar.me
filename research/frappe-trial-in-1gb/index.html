@@ -28,31 +28,47 @@
 </head>
 <body>
 <h1>Fit a Frappe trial in a 1 GB VM</h1>
-<p class="meta">Overnight measurements, 4 December 2026. This page changes during the night. Last update: <span id="updated">06:25 IST</span>.</p>
+<p class="meta">Overnight measurements, 4 December 2026. This page changes during the night. Last update: <span id="updated">08:50 IST</span>. Final for this night.</p>
 
 <h2>Situation</h2>
 <p>A trial runs one Frappe site on a small VM. The VM has 1 GB of memory, but Linux shows only 956 MB. It has 1 vCPU and 1 GB of swap. Pilot runs the bench in lite mode: one Python process (the runner) serves web requests and background jobs. The bench also runs MariaDB, two Redis servers, nginx, the Pilot admin and the Frappe flow server.</p>
 <p>The test site has Frappe (develop), ERPNext, Helpdesk, Insights, Builder, India Compliance and Telephony. The goal: the trial must fit in 1 GB with little swap, and no task or request may fail.</p>
 
-<h2>Results so far</h2>
-<p>Each change below is on a local branch. Nothing is pushed. Each was measured on the 1 GB test VM or on a laptop bench, and the tests near each change pass.</p>
+<h2>Result</h2>
+<p>With all changes, the 1 GB VM runs 14 apps (twice as many as at the start) with less memory and less swap. The 97-request workload has no failures, and the first Flow chat works.</p>
+<table>
+  <tr><th>On the 1 GB VM, after the workload and one Flow chat</th><th class="n">Start (7 apps)</th><th class="n">End (14 apps)</th></tr>
+  <tr><td>RAM used</td><td class="n">743 MB</td><td class="n">612 MB</td></tr>
+  <tr><td>Swap used</td><td class="n">521 MB</td><td class="n">298 MB</td></tr>
+  <tr><td>Frappe runner, RAM + swap</td><td class="n">312 MB</td><td class="n">211 MB</td></tr>
+  <tr><td>Flow server after a chat</td><td class="n">~270 MB</td><td class="n">85 MB</td></tr>
+  <tr><td>Flow server when idle for 10 minutes</td><td class="n">~80 MB</td><td class="n">0 MB</td></tr>
+  <tr><td>MariaDB PSS</td><td class="n">316 MB</td><td class="n">248 MB</td></tr>
+  <tr><td>First Flow message</td><td class="n">timed out</td><td class="n">works</td></tr>
+</table>
+<p class="note">The apps at the end: Frappe, ERPNext, India Compliance, Telephony, Helpdesk, Insights, Builder, CRM, HRMS, Gameplan, Payments, LMS, Lending and Education. MariaDB grows with the number of tables; with the start profile it was 316 MB for 7 apps.</p>
+
+<h2>Changes</h2>
+<p>All changes are on local branches. Nothing is pushed. A second reviewer (Codex) checked the Pilot and Frappe changes over three rounds each, and every valid finding is fixed.</p>
 <table>
   <tr><th>Change</th><th>Where</th><th>Effect, measured</th></tr>
-  <tr><td>Small MariaDB profile on 1 GB VMs</td><td>Pilot</td><td>MariaDB PSS 316 → 148 MB. Workload 12.7 → 10.6 s, 0 failures.</td></tr>
-  <tr><td>Flow talks to OpenAI-compatible gateways over plain HTTP, without litellm</td><td>Frappe flow harness</td><td>Flow server after a chat 208–218 → 80 MB. First message 2.7 s; before, it failed with a timeout. Request bodies and events are the same as with litellm in 4 test cases.</td></tr>
-  <tr><td>Find a model's provider without litellm in the web worker</td><td>Frappe</td><td>The worker no longer loads litellm (~170 MB) for a session with its own provider key. That import took 15–20 s on the VM, 154 s under load.</td></tr>
-  <tr><td>Start the flow server on the first request, stop it after 10 idle minutes</td><td>Pilot and Frappe</td><td>An idle site holds 0 MB for Flow. On the VM the server stopped by itself and the socket stayed. On a laptop the next request started it again in 0.34 s.</td></tr>
-  <tr><td>Load server-script, print, spreadsheet and CLI code only when used</td><td>Frappe</td><td>Worker with ERPNext and HRMS: 157 → 141 MB after the Desk boot, 189 → 175 MB after 30 forms. 149 fewer modules.</td></tr>
-  <tr><td>Read images with OCR in a child process</td><td>Frappe</td><td>The worker stays at its size after OCR. Before, it kept about 157 MB until it restarted.</td></tr>
-  <tr><td>Let a build's Node heap use the swap that its memory limit allows</td><td>Pilot</td><td>The Wiki install failed with "JavaScript heap out of memory" at a 146 MB heap. The retry runs with a 606 MB heap.</td></tr>
+  <tr><td>Do not import Insights' data stack (ibis, pandas, numpy, SQLAlchemy) or Builder's analytics (DuckDB, pandas) for the Desk boot</td><td>Insights, Builder</td><td>Worker on the 14-app site: 235 → 179 MB after the boot, 264 → 209 MB after 30 forms. 2,180 → 1,302 modules at boot.</td></tr>
+  <tr><td>Flow talks to OpenAI-compatible gateways over plain HTTP, without litellm</td><td>Frappe flow harness</td><td>Flow server after a chat 208–218 → 62–85 MB. Requests and events are the same as with litellm in 6 test cases; cost is the same, also for long prompts and the flex and priority tiers.</td></tr>
+  <tr><td>Find a model's provider without litellm in the web worker</td><td>Frappe</td><td>The worker no longer loads litellm (~170 MB) for a session with its own provider key. The answer is the same as litellm's for 39,047 model ids.</td></tr>
+  <tr><td>Start the Flow server on the first request, stop it after 10 idle minutes, and wait for it to start</td><td>Pilot, Frappe</td><td>An idle site holds 0 MB for Flow. A chat after an idle stop works: 8–15 s to start a session on the VM.</td></tr>
+  <tr><td>Small MariaDB profile on 1 GB VMs</td><td>Pilot</td><td>316 → 148 MB PSS on the same data. Workload 12.7 → 10.6 s.</td></tr>
+  <tr><td>Load server-script, print, spreadsheet and CLI code only when used</td><td>Frappe</td><td>Worker with ERPNext and HRMS: 157 → 141 MB after the boot, 189 → 175 MB after 30 forms.</td></tr>
+  <tr><td>Read images with OCR in a child process</td><td>Frappe</td><td>The worker keeps 0 MB after OCR, where it kept about 157 MB.</td></tr>
+  <tr><td>A build's Node heap may use the swap that its limit allows</td><td>Pilot</td><td>Removes the "JavaScript heap out of memory" failure at a 146 MB heap.</td></tr>
+  <tr><td>Add build swap when free swap is low, sized to the free disk</td><td>Pilot</td><td>Before, a VM with any swap got no build swap.</td></tr>
 </table>
 
-<h3>Failures found on the VM</h3>
+<h2>Still open</h2>
 <ul>
-  <li>The first Flow message failed with <code>ReadTimeout</code>: the server imported litellm inside that request, and the site waits only 15 s.</li>
-  <li>The Wiki install failed: no prebuilt assets for its commit, and the source build ran out of Node heap. Fixed in Pilot (last row above). The retry is running.</li>
-  <li>HRMS rebuilt all 6 Frappe page islands on the VM, because it adds 2 islands. That step took 2 minutes, and swap peaked at 946 of 1,023 MB.</li>
-  <li>No OOM kill so far. Installed and passed: CRM, HRMS, Gameplan, Helpdesk, Insights, Builder, ERPNext.</li>
+  <li><b>Wiki cannot install on this VM.</b> Its commit has no prebuilt assets, so the VM builds the frontend from source. With the fixes it no longer runs out of memory, but with 1 vCPU and swap the build passes Pilot's 1-hour task limit. A trial needs prebuilt assets for every app it offers.</li>
+  <li><b>A task timeout leaves a half-installed app.</b> The timeout stops the install without its rollback: Wiki stayed in <code>apps/</code>, <code>apps.txt</code> and the environment, and the build swap stayed on.</li>
+  <li><b>The disk fills up.</b> Source builds left a 2.3 GB Yarn cache on a 12.5 GB disk, so there was no room for build swap. Pilot does not clean it.</li>
+  <li>Each app install with page islands rebuilds all of Frappe's page islands on the VM (HRMS: 2 minutes, swap near its limit).</li>
 </ul>
 
 <h2>Memory at the start</h2>
@@ -122,10 +138,6 @@
 <p class="note">Costs are RSS growth after <code>frappe.init</code> and <code>connect</code>, one fresh process per package. Packages share some modules, so the numbers do not add up exactly.</p>
 <p>Two ideas that did not help much: skipping the print CSS at boot saves only 8.6 MB, because India Compliance's boot hooks load the same modules. Running Python with <code>-OO</code> (no docstrings) saves only 6 MB of 190 MB, and it removes <code>assert</code> statements, so it is not safe.</p>
 
-<h2>Still running</h2>
-<ul>
-  <li>Wiki install again with the Node heap fix, then LMS, Payments, Lending and Education.</li>
-  <li>The full set of numbers on the VM with all patches, after the installs finish.</li>
-</ul>
+
 </body>
 </html>
