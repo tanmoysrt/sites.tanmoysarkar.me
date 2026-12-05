@@ -260,26 +260,38 @@ sequenceDiagram
 <tr><td>Atlas host sync</td><td>Sends privileged VM addresses.</td><td>Also sends privileged Metal Interface addresses.</td></tr>
 <tr><td>Atlas WireGuard gateway</td><td>Host sync sends return routes for VMs with <b>Accessible via WireGuard Gateway</b>.</td><td>Also send them for Metal Interfaces with the flag. <b>Network Gateway</b> goes in the Metal network request, the same as for a VM.</td></tr>
 <tr><td>Atlas Public IP Allocation</td><td>Links only a VM. The saved request, validation and jobs need a VM.</td><td>Add an optional Metal Interface link. Change the saved request, validation, reconciliation, detach and the network lock together. Both owners share one set of network operations.</td></tr>
-<tr><td>Metal API</td><td><code>/v1/vms/:id</code> and its <code>/network</code> route.</td><td>Add <code>/v1/interfaces/:id</code> and <code>/v1/interfaces/:id/network</code>.</td></tr>
-<tr><td>Metal user IDs</td><td>One allocator under one lock reads VM records. Veth names come from the user ID.</td><td>The same allocator and lock also cover interfaces. A clash would make Metal delete the other owner's veth as stale.</td></tr>
-<tr><td>Metal namespace setup</td><td>Creates <code>tap0</code> as a TAP device.</td><td>For an interface, creates <code>tap0</code> as a veth and sets up the process side.</td></tr>
+<tr><td>Metal API</td><td><code>/v1/vms/:id</code> and its <code>/network</code> route.</td><td>One optional field on create, <code>kind: "interface"</code>. No new route.</td></tr>
+<tr><td>Metal user IDs</td><td>One allocator under one lock. Veth names come from the user ID.</td><td>No change. An interface is a VM record, so it shares the allocator.</td></tr>
+<tr><td>Metal namespace setup</td><td>Creates <code>tap0</code> as a TAP device.</td><td>One branch makes <code>tap0</code> a veth. One function writes <code>eth0</code>. Release also deletes the process namespace.</td></tr>
+<tr><td>Metal runtime and storage</td><td>Firecracker and ZFS, behind the <code>Runtime</code> and <code>Storage</code> interfaces.</td><td>A small namespace runtime and a no-op storage, chosen from <code>kind</code>.</td></tr>
 <tr><td>WG Mesh eBPF</td><td>Maps addresses to interfaces.</td><td>No change.</td></tr>
 <tr><td>Host capacity</td><td>Metal admits VM memory.</td><td>No change. The operator reserves host memory for the process in the metald capacity settings.</td></tr>
 </table>
-<p>The formal models of the VM lifecycle, host memory and migration do not change. A Metal Interface has no VM lifecycle, does not migrate and does not use Metal memory admission.</p>
+<p>The formal models should not change. The lifecycle states and transitions stay the same, and only the implementation behind <code>Runtime</code> differs. Sleep stays off, and an interface has no memory to admit. This reasoning goes to a person for approval before any code.</p>
 
 <h2 id="small">Keep the change small</h2>
 <p>A Metal Interface is the network part of a VM. So every piece reuses the VM code, and nothing gets a second implementation.</p>
 <table>
 <tr><th>Piece</th><th>Reuse</th></tr>
-<tr><td>Metal record</td><td>Same desired and observed records, generation and reconcile pattern as a VM. The network part uses the VM network specification type and its validation.</td></tr>
+<tr><td>Metal record</td><td>A normal VM record with one optional field, <code>kind: "interface"</code>. The same API, store, reconciler, generation number and startup resync. For an interface, the create request does not require compute, disk or image.</td></tr>
+<tr><td>Metal runtime and storage</td><td>The manager chooses them from <code>kind</code>, behind the existing <code>Runtime</code> and <code>Storage</code> interfaces. The namespace runtime creates the process namespace on Start, reports running while it exists, does nothing on Stop and deletes it on Remove. Snapshot, sleep, console and migrate return "unsupported". The storage does nothing.</td></tr>
+<tr><td>Metal network</td><td>The same <code>LinuxAllocator</code> steps as a VM: host veth, firewall, routes, NAT, mesh, limits and traffic monitor. See the one branch below.</td></tr>
 <tr><td>Metal lifecycle</td><td>Metal never deletes an interface unless Atlas sends <code>DELETE</code>. At startup it ensures every stored interface. If a namespace exists, Metal repairs inside it and never recreates it.</td></tr>
-<tr><td>Metal user IDs</td><td>Same allocator and lock as VMs.</td></tr>
+<tr><td>Metal user IDs</td><td>Interface records are VM records, so they share the allocator and lock with no change.</td></tr>
 <tr><td>Atlas service</td><td>One base class for network owners, with <code>update_network</code>, <code>get_routes_with</code>, <code>get_routes_without</code>, <code>change_lock</code> and <code>get_information</code>. <code>VirtualMachineService</code> and <code>MetalInterfaceService</code> extend it. These are the only service methods that the public IP service calls.</td></tr>
 <tr><td>Public IPs</td><td>The existing public IP service, for every mode: static direct, provider direct (AWS Elastic IP, Scaleway) and routed IPv6. A provider attach uses the server of the interface. Only a larger direct IPv6 block waits, because the process namespace must own its addresses.</td></tr>
 <tr><td>Desk</td><td>Same dialogs as the VM form for firewall, throughput, routes, public IPs, WireGuard gateway access, privilege and network gateway. They move to one shared script.</td></tr>
 <tr><td>Create and terminate</td><td>Same <code>is_draft</code> and <code>is_terminating</code> reconciliation as a VM.</td></tr>
 </table>
+
+<h3>The one network branch</h3>
+<p>The VM and the interface run the same network code. They differ in one line, where Metal creates <code>tap0</code>:</p>
+<pre><code>// VM
+ip tuntap add tap0 mode tap user &lt;uid&gt; group &lt;gid&gt;
+
+// Metal Interface
+ip link add tap0 type veth peer name eth0 netns mi-42-0008</code></pre>
+<p>In a VM, the guest agent writes <code>eth0</code> from MMDS. For an interface, one Metal function writes the same values with <code>ip</code> commands, from the same constants and request. So a value cannot drift between the two. Release is the same, and then it also deletes <code>mi-42-0008</code>.</p>
 
 <h2 id="phases">Phases</h2>
 <script type="text/mermaid" data-label="Phase 0 manual proof, then phase 1 Metal resource, then phase 2 Atlas DocType, then phase 3 public IPs, then phase 4 docs.">
@@ -292,15 +304,14 @@ flowchart LR
 <p><b>Exit check:</b> a same-tenant VM reaches the address. Another tenant cannot. A spoofed source drops. A privileged process reaches every tenant. Public IPv4 and IPv6 reach the process. A firewall rule blocks a port. The throughput limit works. Traffic counters, the TCP MSS clamp, proxy NDP and outbound IPv4 masquerade work.</p>
 <p><b>Rollback:</b> delete the namespaces.</p>
 
-<h3>Phase 1: Metal interface resource</h3>
+<h3>Phase 1: Metal interface kind</h3>
 <p>One pull request each, in this order:</p>
 <ol>
-<li><code>feat(metal): Store Metal Interface records</code>, with one user ID allocator and lock for VMs and interfaces.</li>
-<li><code>feat(metal): Connect a Metal Interface namespace with a veth</code></li>
-<li><code>feat(metal): Add the interface API</code>, with reconcile and startup resync.</li>
+<li><code>feat(metal): Connect a process namespace to a VM network with a veth</code></li>
+<li><code>feat(metal): Add the interface kind to VM records</code>, with the namespace runtime and the no-op storage.</li>
 </ol>
 <p><b>Exit check:</b> an integration test on a development host creates an interface, reaches it over the mesh and deletes it. No namespace, rule or map entry is left.</p>
-<p><b>Rollback:</b> remove every interface and check the cleanup first. Then downgrade metald. An old metald reads only VM records, so it could give a live interface's user ID to a new VM.</p>
+<p><b>Rollback:</b> remove every interface and check the cleanup first. Then downgrade metald. Metal records reject unknown fields, so an old metald cannot read a record with <code>kind</code>. Atlas and metald upgrade together.</p>
 
 <h3>Phase 2: Atlas Metal Interface</h3>
 <p>Host drain refuses a host that has a Metal Interface. This ships first, because an interface cannot move. Then the DocType, the shared naming series, the Metal client, the privileged list, Edit Routes, Edit Firewall, status and delete.</p>
@@ -314,7 +325,7 @@ flowchart LR
 <p>A handbook page under networking, and updates to the Metal network specification.</p>
 
 <h2 id="review">Codex review</h2>
-<p>Codex reviewed the first draft. It found 6 issues. Each one was checked in the code, and the plan above includes the fix.</p>
+<p>Codex reviewed the first draft. It found 6 issues. Each one was checked in the code, and the plan above includes the fix. The first two issues no longer apply to the final design, because interface records are VM records and share the user ID allocator.</p>
 <table>
 <tr><th>Issue</th><th>Fix in the plan</th></tr>
 <tr><td>Separate user ID allocation for interfaces can race with VM creation.</td><td>One allocator and one lock for all owners.</td></tr>
