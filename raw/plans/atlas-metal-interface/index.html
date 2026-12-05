@@ -154,9 +154,15 @@ flowchart LR
 <li>Atlas names it <code>mi-&lt;tenant&gt;-&lt;number&gt;</code> and derives the mesh address. It sends the network request to Metal.</li>
 <li>Metal creates both namespaces and registers the mesh address. The status changes to <code>Active</code>.</li>
 <li>Run the process in the process namespace with systemd:
-<pre><code>[Service]
+<pre><code>[Unit]
+After=metald.service
+
+[Service]
 NetworkNamespacePath=/run/netns/mi-42-0008
-ExecStart=/usr/lib/postgresql/17/bin/postgres -D /data/pg</code></pre></li>
+ExecStart=/usr/lib/postgresql/17/bin/postgres -D /data/pg
+Restart=on-failure
+RestartSec=5s</code></pre>
+<p>systemd joins the namespace when it starts the process. The namespace must exist at that moment, or the start fails. After a host reboot, <code>/run/netns</code> is empty until metald creates the namespace again. <code>Restart=on-failure</code> retries the start until the namespace is back.</p></li>
 <li>Optional: <b>Attach Public IPv4</b>, <b>Attach Public IPv6</b>, <b>Edit Routes</b>, <b>Edit Firewall</b>. These are the same actions as on a VM.</li>
 </ol>
 <p>There is no port mapping. The process owns every port of its address. To limit access, use the firewall, the same as for a VM.</p>
