@@ -64,6 +64,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <li><a href="#access">Who can reach it</a></li>
 <li><a href="#packet">One packet, end to end</a></li>
 <li><a href="#changes">What changes</a></li>
+<li><a href="#small">Keep the change small</a></li>
 <li><a href="#phases">Phases</a></li>
 <li><a href="#review">Codex review</a></li>
 <li><a href="#limits">What this does not solve</a></li>
@@ -223,6 +224,19 @@ Tags
 </table>
 <p>The formal models of the VM lifecycle, host memory and migration do not change. A Metal Interface has no VM lifecycle, does not migrate and does not use Metal memory admission.</p>
 
+<h2 id="small">Keep the change small</h2>
+<p>A Metal Interface is the network part of a VM. So every piece reuses the VM code, and nothing gets a second implementation.</p>
+<table>
+<tr><th>Piece</th><th>Reuse</th></tr>
+<tr><td>Metal record</td><td>Same desired and observed records, generation and reconcile pattern as a VM. The network part uses the VM network specification type and its validation.</td></tr>
+<tr><td>Metal lifecycle</td><td>Metal never deletes an interface unless Atlas sends <code>DELETE</code>. At startup it ensures every stored interface. If a namespace exists, Metal repairs inside it and never recreates it.</td></tr>
+<tr><td>Metal user IDs</td><td>Same allocator and lock as VMs.</td></tr>
+<tr><td>Atlas service</td><td>One base class for network owners, with <code>update_network</code>, <code>get_routes_with</code>, <code>get_routes_without</code>, <code>change_lock</code> and <code>get_information</code>. <code>VirtualMachineService</code> and <code>MetalInterfaceService</code> extend it. These are the only service methods that the public IP service calls.</td></tr>
+<tr><td>Public IPs</td><td>The existing public IP service, for every mode: static direct, provider direct (AWS Elastic IP, Scaleway) and routed IPv6. A provider attach uses the server of the interface. Only a larger direct IPv6 block waits, because the process namespace must own its addresses.</td></tr>
+<tr><td>Desk</td><td>Same dialogs as the VM form for firewall, throughput, routes, public IPs, WireGuard gateway access, privilege and network gateway. They move to one shared script.</td></tr>
+<tr><td>Create and terminate</td><td>Same <code>is_draft</code> and <code>is_terminating</code> reconciliation as a VM.</td></tr>
+</table>
+
 <h2 id="phases">Phases</h2>
 <div class="diagram" role="img" aria-label="Phase 0 manual proof, then phase 1 Metal resource, then phase 2 Atlas DocType, then phase 3 public IPs, then phase 4 docs." style="--diagram-width: 818px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 818 61" width="818" height="61" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_P0_P1_0"><path d="M149.84,30.5L190.84,30.5"/><path class="pele-marker" d="M197.84,30.5L189.84,33.86L189.84,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P1_P2_0"><path d="M341.99,30.5L382.99,30.5"/><path class="pele-marker" d="M389.99,30.5L381.99,33.86L381.99,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P2_P3_0"><path d="M516.25,30.5L557.25,30.5"/><path class="pele-marker" d="M564.25,30.5L556.25,33.86L556.25,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P3_P4_0"><path d="M678.06,30.5L719.06,30.5"/><path class="pele-marker" d="M726.06,30.5L718.06,33.86L718.06,27.14Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="P0" transform="translate(78.92,30.5)"><rect x="-70.92" y="-22.5" width="141.84" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">0. Prove by hand</text></g><g class="pele-node pele-shape-rect" data-id="P1" transform="translate(269.92,30.5)"><rect x="-72.07" y="-22.5" width="144.15" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">1. Metal resource</text></g><g class="pele-node pele-shape-rect" data-id="P2" transform="translate(453.12,30.5)"><rect x="-63.13" y="-22.5" width="126.26" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">2. Atlas record</text></g><g class="pele-node pele-shape-rect" data-id="P3" transform="translate(621.15,30.5)"><rect x="-56.91" y="-22.5" width="113.81" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">3. Public IPs</text></g><g class="pele-node pele-shape-rect" data-id="P4" transform="translate(767.79,30.5)"><rect x="-41.73" y="-22.5" width="83.46" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">4. Docs</text></g></g></svg></div>
 
@@ -246,7 +260,7 @@ Tags
 <p><b>Exit check:</b> create, use and delete on development. The privileged flag works across tenants.</p>
 
 <h3>Phase 3: public IPs</h3>
-<p>Attach and detach public IPv4 and IPv6. Public IPv6 supports a <code>/128</code> and routed IPv6 from the IPv6 router. A larger direct IPv6 block is out of scope for now, because the process namespace would have to own its addresses.</p>
+<p>Attach and detach public IPv4 and IPv6 through the existing public IP service, in every mode: static direct, provider direct and routed IPv6. A larger direct IPv6 block is out of scope for now, because the process namespace would have to own its addresses.</p>
 <p><b>Exit check:</b> attach and detach both versions. Request numbers and the network lock work the same as for a VM.</p>
 
 <h3>Phase 4: docs</h3>
