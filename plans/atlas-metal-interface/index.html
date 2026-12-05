@@ -52,7 +52,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <main>
 <h1>Metal Interface plan</h1>
 <p class="lead">Some services cannot run in a Firecracker VM. They need direct disk access, and the VM overhead is too high. This plan gives such a process the same network as an Atlas VM: a mesh address in its tenant, the privileged flag, public IPv4 and IPv6, routes and a firewall. Atlas does not manage the process. It manages only its network.</p>
-<p><span class="status">Proposed, 2026-12-05. Not built.</span></p>
+<p><span class="status">Agreed, 2026-12-05. Not built.</span></p>
 
 <nav><ol>
 <li><a href="#problem">Problem</a></li>
@@ -68,7 +68,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <li><a href="#phases">Phases</a></li>
 <li><a href="#review">Codex review</a></li>
 <li><a href="#limits">What this does not solve</a></li>
-<li><a href="#decisions">Decisions to approve</a></li>
+<li><a href="#decisions">Decisions</a></li>
 </ol></nav>
 
 <h2 id="problem">Problem</h2>
@@ -250,12 +250,7 @@ ip link add tap0 type veth peer name eth0 netns mi-42-0008</code></pre>
 <p>In a VM, the guest agent writes <code>eth0</code> from MMDS. For an interface, one Metal function writes the same values with <code>ip</code> commands, from the same constants and request. So a value cannot drift between the two. Release is the same, and then it also deletes <code>mi-42-0008</code>.</p>
 
 <h2 id="phases">Phases</h2>
-<div class="diagram" role="img" aria-label="Phase 0 manual proof, then phase 1 Metal resource, then phase 2 Atlas DocType, then phase 3 public IPs, then phase 4 docs." style="--diagram-width: 818px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 818 61" width="818" height="61" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_P0_P1_0"><path d="M149.84,30.5L190.84,30.5"/><path class="pele-marker" d="M197.84,30.5L189.84,33.86L189.84,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P1_P2_0"><path d="M341.99,30.5L382.99,30.5"/><path class="pele-marker" d="M389.99,30.5L381.99,33.86L381.99,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P2_P3_0"><path d="M516.25,30.5L557.25,30.5"/><path class="pele-marker" d="M564.25,30.5L556.25,33.86L556.25,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P3_P4_0"><path d="M678.06,30.5L719.06,30.5"/><path class="pele-marker" d="M726.06,30.5L718.06,33.86L718.06,27.14Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="P0" transform="translate(78.92,30.5)"><rect x="-70.92" y="-22.5" width="141.84" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">0. Prove by hand</text></g><g class="pele-node pele-shape-rect" data-id="P1" transform="translate(269.92,30.5)"><rect x="-72.07" y="-22.5" width="144.15" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">1. Metal resource</text></g><g class="pele-node pele-shape-rect" data-id="P2" transform="translate(453.12,30.5)"><rect x="-63.13" y="-22.5" width="126.26" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">2. Atlas record</text></g><g class="pele-node pele-shape-rect" data-id="P3" transform="translate(621.15,30.5)"><rect x="-56.91" y="-22.5" width="113.81" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">3. Public IPs</text></g><g class="pele-node pele-shape-rect" data-id="P4" transform="translate(767.79,30.5)"><rect x="-41.73" y="-22.5" width="83.46" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">4. Docs</text></g></g></svg></div>
-
-<h3>Phase 0: prove it by hand (no code)</h3>
-<p>On a development host, create a VM-style namespace. Replace <code>tap0</code> with a veth pair into a second namespace. Set <code>eth0</code> the way the guest agent does. Run a small HTTP server there.</p>
-<p><b>Exit check:</b> a same-tenant VM reaches the address. Another tenant cannot. A spoofed source drops. A privileged process reaches every tenant. Public IPv4 and IPv6 reach the process. A firewall rule blocks a port. The throughput limit works. Traffic counters, the TCP MSS clamp, proxy NDP and outbound IPv4 masquerade work.</p>
-<p><b>Rollback:</b> delete the namespaces.</p>
+<div class="diagram" role="img" aria-label="Phase 1 Metal resource, then phase 2 Atlas DocType, then phase 3 public IPs, then phase 4 docs." style="--diagram-width: 628px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 628 61" width="628" height="61" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_P1_P2_0"><path d="M152.15,30.5L193.15,30.5"/><path class="pele-marker" d="M200.15,30.5L192.15,33.86L192.15,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P2_P3_0"><path d="M326.41,30.5L367.41,30.5"/><path class="pele-marker" d="M374.41,30.5L366.41,33.86L366.41,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_P3_P4_0"><path d="M488.22,30.5L529.22,30.5"/><path class="pele-marker" d="M536.22,30.5L528.22,33.86L528.22,27.14Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="P1" transform="translate(80.08,30.5)"><rect x="-72.07" y="-22.5" width="144.15" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">1. Metal resource</text></g><g class="pele-node pele-shape-rect" data-id="P2" transform="translate(263.28,30.5)"><rect x="-63.13" y="-22.5" width="126.26" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">2. Atlas record</text></g><g class="pele-node pele-shape-rect" data-id="P3" transform="translate(431.31,30.5)"><rect x="-56.91" y="-22.5" width="113.81" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">3. Public IPs</text></g><g class="pele-node pele-shape-rect" data-id="P4" transform="translate(577.95,30.5)"><rect x="-41.73" y="-22.5" width="83.46" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">4. Docs</text></g></g></svg></div>
 
 <h3>Phase 1: Metal interface kind</h3>
 <p>One pull request each, in this order:</p>
@@ -263,7 +258,7 @@ ip link add tap0 type veth peer name eth0 netns mi-42-0008</code></pre>
 <li><code>feat(metal): Connect a process namespace to a VM network with a veth</code></li>
 <li><code>feat(metal): Add the interface kind to VM records</code>, with the namespace runtime and the no-op storage.</li>
 </ol>
-<p><b>Exit check:</b> an integration test on a development host creates an interface, reaches it over the mesh and deletes it. No namespace, rule or map entry is left.</p>
+<p><b>Exit check:</b> on a development host, create an interface and run a process in it with systemd. A same-tenant VM reaches it. Another tenant cannot. A spoofed source drops. A privileged process reaches every tenant. Public IPv4 and IPv6 reach it. The firewall, throughput limit, traffic counters, MSS clamp, proxy NDP and outbound masquerade work. The unit starts again after a host reboot. Delete leaves no namespace, rule or map entry.</p>
 <p><b>Rollback:</b> remove every interface and check the cleanup first. Then downgrade metald. Metal records reject unknown fields, so an old metald cannot read a record with <code>kind</code>. Atlas and metald upgrade together.</p>
 
 <h3>Phase 2: Atlas Metal Interface</h3>
@@ -298,14 +293,17 @@ ip link add tap0 type veth peer name eth0 netns mi-42-0008</code></pre>
 </ul>
 <div class="note"><p><strong>Hard question:</strong> what happens to a running process if Metal recreates its namespace? The process keeps the old namespace and loses its network. So Metal never recreates a namespace that exists. It repairs inside it, the same as for a VM. On delete, the operator stops the unit first, and Atlas can refuse delete while a process still runs in the namespace.</p></div>
 
-<h2 id="decisions">Decisions to approve</h2>
-<div class="ask">
-<ol>
-<li><strong>Namespace names.</strong> The process joins <code>mi-42-0008</code>. Metal keeps <code>metal-mi-42-0008</code>. Is that clear enough?</li>
-<li><strong>Tenants.</strong> Start with tenant 0 only. Allow other tenants later?</li>
-<li><strong>Phase 0.</strong> Run the manual proof on a development host next?</li>
-</ol>
-</div>
+<h2 id="decisions">Decisions</h2>
+<table>
+<tr><th>Decision</th><th>Result</th></tr>
+<tr><td>Name</td><td>Metal Interface. Record <code>mi-42-0008</code>, process namespace <code>mi-42-0008</code>, Metal namespace <code>metal-mi-42-0008</code>.</td></tr>
+<tr><td>Process</td><td>The operator runs it with systemd <code>NetworkNamespacePath</code>. Atlas manages only the network.</td></tr>
+<tr><td>Network</td><td>The same as a VM: tenant, mesh address, privileged flag, public IPs, routes, firewall, throughput, WireGuard gateway access, network gateway. No port mapping.</td></tr>
+<tr><td>Metal</td><td>A VM record with <code>kind: "interface"</code>, a namespace runtime and the same network code with one branch.</td></tr>
+<tr><td>Formal models</td><td>No change. Approved.</td></tr>
+<tr><td>Manual proof by hand</td><td>Skipped. Phase 1 checks the network on a development host.</td></tr>
+<tr><td>Desk form and actions</td><td>Approved, as shown above.</td></tr>
+</table>
 </main>
 </body>
 </html>
