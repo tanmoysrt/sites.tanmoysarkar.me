@@ -58,6 +58,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <li><a href="#problem">Problem</a></li>
 <li><a href="#idea">The idea</a></li>
 <li><a href="#namespaces">Two namespaces</a></li>
+<li><a href="#flow">How traffic reaches the process</a></li>
 <li><a href="#setup">How an operator sets it up</a></li>
 <li><a href="#access">Who can reach it</a></li>
 <li><a href="#packet">One packet, end to end</a></li>
@@ -100,6 +101,52 @@ flowchart LR
 <tr><td><code>mi-42-0008</code></td><td>Process</td><td><code>eth0</code> with the fixed guest MAC, <code>172.16.0.2/24</code>, the mesh <code>/128</code>, default routes and MTU. Metal writes these values. No guest agent is necessary.</td></tr>
 </table>
 <div class="note"><p><strong>Why not one namespace?</strong> If the process ran in the Metal namespace, its traffic would use the INPUT and OUTPUT chains, not FORWARD. The VM firewall filters only FORWARD, so it would not apply. Also, a process with <code>CAP_NET_ADMIN</code> could change the NAT rules.</p></div>
+
+<h2 id="flow">How traffic reaches the process</h2>
+<p>The setup is the same as for a VM. All traffic, from the internet or from the mesh, passes through the Metal namespace before it reaches the process. So the firewall, NAT and throughput limits always apply, and the process cannot change them.</p>
+
+<script type="text/mermaid" data-label="Internet traffic enters the host uplink and mesh traffic enters wg0. Both go through the host veth into the Metal namespace, which has the firewall and limits, then through the tap0 veth into the process namespace.">
+flowchart LR
+  subgraph outside["Outside"]
+    direction TB
+    I["Internet client"]
+    V["Tenant 42 VM<br/>other host"]
+  end
+  subgraph host["Metal host"]
+    direction LR
+    U["Uplink<br/>public IP"]
+    W["wg0<br/>WG Mesh hook"]
+    M["metal-mi-42-0008<br/>firewall, NAT, tc"]
+    P["mi-42-0008<br/>eth0, postgres"]
+    U -->|"vh-1042"| M
+    W -->|"vh-1042"| M
+    M -->|"tap0 veth"| P
+  end
+  I -->|public| U
+  V -->|mesh| W
+</script>
+
+<h3>Mesh path</h3>
+<p>A tenant 42 VM connects to <code>fdaa:1:0:2a::8</code>.</p>
+<ol>
+<li><b>wg0.</b> The WG Mesh hook unwraps the packet, finds the address in <code>local_vms</code> and sends it to the host veth <code>vh-1042</code>.</li>
+<li><b>Metal namespace.</b> The firewall checks the packet, because the packet is forwarded through this namespace. The throughput limit counts it.</li>
+<li><b>Process namespace.</b> The packet reaches <code>eth0</code> through the <code>tap0</code> veth. Postgres sees the real mesh address of the VM.</li>
+</ol>
+
+<h3>Public path</h3>
+<p>An internet client connects to <code>203.0.113.10</code>.</p>
+<ol>
+<li><b>Uplink.</b> The host translates the public IPv4 address to the address of the Metal namespace. For IPv6, it translates the public <code>/128</code> to the mesh address.</li>
+<li><b>Metal namespace.</b> For IPv4, a second translation goes to <code>172.16.0.2</code>. Then the firewall checks the packet.</li>
+<li><b>Process namespace.</b> The packet reaches postgres with the real client address.</li>
+</ol>
+
+<h3>Outbound path</h3>
+<p>The process sends to its default gateway, <code>172.16.0.1</code> or the mesh gateway. Both are in the Metal namespace. From there the traffic follows the same rules as for a VM: routes, translation to the public IP, and the WG Mesh source check on <code>vh-1042</code>.</p>
+
+<h3>What the process sees</h3>
+<p>Only <code>eth0</code> with <code>172.16.0.2</code>, its mesh address and default routes. It cannot see the host, <code>wg0</code> or the Metal rules. This is the same view that a VM guest has.</p>
 
 <h2 id="setup">How an operator sets it up</h2>
 <ol>
