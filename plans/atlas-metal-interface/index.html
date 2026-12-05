@@ -60,6 +60,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <li><a href="#namespaces">Two namespaces</a></li>
 <li><a href="#flow">How traffic reaches the process</a></li>
 <li><a href="#setup">How an operator sets it up</a></li>
+<li><a href="#actions">Actions</a></li>
 <li><a href="#access">Who can reach it</a></li>
 <li><a href="#packet">One packet, end to end</a></li>
 <li><a href="#changes">What changes</a></li>
@@ -137,7 +138,7 @@ RestartSec=5s</code></pre>
 <p>There is no port mapping. The process owns every port of its address. To limit access, use the firewall, the same as for a VM.</p>
 
 <h3>The Desk form</h3>
-<p>The form follows the Virtual Machine form. Every network field has the same name and label as on a VM, so shared code reads both the same way. The network values are read from Metal. You change them with actions: <b>Attach Public IPv4</b>, <b>Attach Public IPv6</b>, <b>Edit Routes</b>, <b>Edit Firewall</b> and <b>Edit Throughput</b>.</p>
+<p>The form follows the Virtual Machine form. Every network field has the same name and label as on a VM, so shared code reads both the same way. The network values are read from Metal. You change them with actions, listed below.</p>
 <pre><code>DocType: Metal Interface
 ----------------------------------------------------------------------------------------------------
 Current State~                                   | Network Namespace Path~
@@ -145,7 +146,7 @@ Current State~                                   | Network Namespace Path~
 Tenant ID*                                       | Use in the systemd unit as NetworkNamespacePath.
 [ Int                                          ] | Error~
 Server*                                          | [ Data                                         ]
-[ Link: Metal Server                           ] | [ ] Is Termination Protected
+[ Link: Metal Server                           ] | [ ] Is Termination Protected~
 -- Network -----------------------------------------------------------------------------------------
 Public IPv4~                                     | WireGuard Mesh IPv6~
 [ Data                                         ] | [ Data                                         ]
@@ -153,8 +154,8 @@ Public IPv6~                                     | Private Throughput (MiB/s)~
 [ Data                                         ] | [ Int                                          ]
 Routed IPv6~                                     | Public Throughput (MiB/s)~
 [ Data                                         ] | [ Int                                          ]
-[ ] Is Privileged                                | [ ] Accessible via WireGuard Gateway~
-[ ] Network Gateway                              |
+[ ] Is Privileged~                               | [ ] Accessible via WireGuard Gateway~
+[ ] Network Gateway~                             |
 -- Routes and Firewall -----------------------------------------------------------------------------
 Routes~                                          | Firewall~
 [ Code                                         ] | [ Code                                         ]
@@ -165,11 +166,29 @@ Tags
 [ Table: Atlas Tag ]</code></pre>
 <table>
 <tr><th>Rule</th><th>Fields</th></tr>
-<tr><td>Set once at creation</td><td>Tenant ID, Server, Is Privileged, Network Gateway.</td></tr>
+<tr><td>Set once at creation</td><td>Tenant ID, Server.</td></tr>
+<tr><td>Changed only by an action</td><td>Is Privileged, Network Gateway, Accessible via WireGuard Gateway, Is Termination Protected.</td></tr>
 <tr><td>Read from Metal</td><td>Current State, Error, Network Namespace Path, all network values.</td></tr>
 <tr><td>Hidden, the same as on a VM</td><td><code>is_draft</code> and <code>is_terminating</code>. They drive create and delete reconciliation.</td></tr>
 <tr><td>Left out</td><td>Compute, disk, image, kernel, sleep, CPU burst, rescue mode, SSH keys, metadata, hostname, MAC, placement rules. None applies to a process on the host.</td></tr>
 </table>
+
+<h3 id="actions">Actions</h3>
+<p>The actions use the same labels, groups and conditions as on the Virtual Machine form.</p>
+<table>
+<tr><th>Group</th><th>Action</th><th>Shown when</th></tr>
+<tr><td>Actions</td><td>Edit Firewall</td><td>Always</td></tr>
+<tr><td>Actions</td><td>Edit Network Throughput</td><td>Always</td></tr>
+<tr><td>Actions</td><td>Attach Public IPv4 / Detach Public IPv4</td><td>No IPv4 / an IPv4 is attached</td></tr>
+<tr><td>Actions</td><td>Attach Public IPv6 / Detach Public IPv6</td><td>No IPv6 / an IPv6 is attached</td></tr>
+<tr><td>Actions</td><td>Edit Routes</td><td>Always</td></tr>
+<tr><td>Actions</td><td>Enable / Disable WG Gateway Access</td><td>Not a network gateway</td></tr>
+<tr><td>Actions</td><td>Enable / Disable Termination Protection</td><td>Always</td></tr>
+<tr><td>Dangerous Actions</td><td>Grant / Revoke Privilege</td><td>Tenant 0</td></tr>
+<tr><td>Dangerous Actions</td><td>Make / Stop Network Gateway</td><td>Privileged</td></tr>
+<tr><td>Dangerous Actions</td><td>Terminate Interface</td><td>Always. Atlas refuses while termination protection is on, or while a process still runs in the namespace.</td></tr>
+</table>
+<p>Left out, because they need a VM: console, Firecracker log, VM journal, start, stop, reboot, pause, resume, snapshot, disk, resize, CPU burst, sleep, SSH keys, metadata, rescue mode, migrate and change kernel.</p>
 
 <h3>Why the number comes from the VM counter</h3>
 <p>Atlas names a VM with a naming series for each tenant: <code>vm-42-0001</code>, <code>vm-42-0002</code>. The mesh address uses that number. If Metal Interfaces had their own <code>mi-42-</code> series, <code>mi-42-0007</code> and <code>vm-42-0007</code> would get the same mesh address. So a Metal Interface takes its number from the <code>vm-42-</code> series and only changes the prefix of its name.</p>
