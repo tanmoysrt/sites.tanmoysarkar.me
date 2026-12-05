@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Atlas Metal Interface Plan</title>
-<meta name="description" content="Plan for Metal Interface: give a process that runs directly on a Metal host the same network as an Atlas VM, with a mesh address, privileged flag, public IPs and firewall.">
+<title>Atlas Virtual Interface Plan</title>
+<meta name="description" content="Plan for Virtual Interface: give a process that runs directly on a Metal host the same network as an Atlas VM, with a mesh address, privileged flag, public IPs and firewall.">
 <style>
 :root {
   color-scheme: light dark;
@@ -50,7 +50,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 </head>
 <body>
 <main>
-<h1>Metal Interface plan</h1>
+<h1>Virtual Interface plan</h1>
 <p class="lead">Some services cannot run in a Firecracker VM. They need direct disk access, and the VM overhead is too high. This plan gives such a process the same network as an Atlas VM: a mesh address in its tenant, the privileged flag, public IPv4 and IPv6, routes and a firewall. Atlas does not manage the process. It manages only its network.</p>
 <p><span class="status">Agreed, 2026-12-05. Not built.</span></p>
 
@@ -78,7 +78,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <h2 id="idea">The idea</h2>
 <p>Firecracker does no networking. Metal, the host daemon, builds every network part of a VM outside the guest. It puts them in a Linux network namespace, <code>metal-&lt;VM name&gt;</code>. A network namespace is a separate copy of the Linux network stack, with its own interfaces, routes and firewall rules.</p>
 <p>In that namespace, Metal sets up the veth link to the host, public IP translation (NAT), the firewall and the throughput limits. On the host, it registers the mesh address with WG Mesh. The guest only owns <code>eth0</code>, behind a TAP device named <code>tap0</code>.</p>
-<p>So a Metal Interface keeps the VM namespace as it is and replaces only the guest end. <code>tap0</code> becomes one end of a veth pair. The other end is <code>eth0</code> in a second namespace, and the process runs there.</p>
+<p>So a Virtual Interface keeps the VM namespace as it is and replaces only the guest end. <code>tap0</code> becomes one end of a veth pair. The other end is <code>eth0</code> in a second namespace, and the process runs there.</p>
 
 <script type="text/mermaid" data-label="Before: the host links to the Metal namespace, which links to Firecracker through tap0. After: the same Metal namespace links through a veth named tap0 to a process namespace where the service runs.">
 flowchart LR
@@ -87,10 +87,10 @@ flowchart LR
     H1["Host uplink and wg0"] -->|veth| M1["metal-vm-42-0007<br/>firewall, NAT, tc"]
     M1 -->|tap0| G1["Firecracker guest<br/>eth0"]
   end
-  subgraph next["Metal Interface"]
+  subgraph next["Virtual Interface"]
     direction LR
-    H2["Host uplink and wg0"] -->|veth| M2["metal-mi-42-0008<br/>same code"]
-    M2 -->|"tap0 = veth"| P2["mi-42-0008<br/>eth0, postgres"]
+    H2["Host uplink and wg0"] -->|veth| M2["metal-vif-42-0008<br/>same code"]
+    M2 -->|"tap0 = veth"| P2["vif-42-0008<br/>eth0, postgres"]
   end
 </script>
 
@@ -99,8 +99,8 @@ flowchart LR
 <h2 id="namespaces">Two namespaces</h2>
 <table>
 <tr><th>Namespace</th><th>Owner</th><th>Holds</th></tr>
-<tr><td><code>metal-mi-42-0008</code></td><td>Metal</td><td>Host veth end, firewall, NAT, throughput limits. The same code as for a VM.</td></tr>
-<tr><td><code>mi-42-0008</code></td><td>Process</td><td><code>eth0</code> with the fixed guest MAC, <code>172.16.0.2/24</code>, the mesh <code>/128</code>, default routes and MTU. Metal writes these values. No guest agent is necessary.</td></tr>
+<tr><td><code>metal-vif-42-0008</code></td><td>Metal</td><td>Host veth end, firewall, NAT, throughput limits. The same code as for a VM.</td></tr>
+<tr><td><code>vif-42-0008</code></td><td>Process</td><td><code>eth0</code> with the fixed guest MAC, <code>172.16.0.2/24</code>, the mesh <code>/128</code>, default routes and MTU. Metal writes these values. No guest agent is necessary.</td></tr>
 </table>
 <div class="note"><p><strong>Why not one namespace?</strong> If the process ran in the Metal namespace, its traffic would use the INPUT and OUTPUT chains, not FORWARD. The VM firewall filters only FORWARD, so it would not apply. Also, a process with <code>CAP_NET_ADMIN</code> could change the NAT rules.</p></div>
 
@@ -118,8 +118,8 @@ flowchart LR
     direction LR
     U["Uplink<br/>public IP"]
     W["wg0<br/>WG Mesh hook"]
-    M["metal-mi-42-0008<br/>firewall, NAT, tc"]
-    P["mi-42-0008<br/>eth0, postgres"]
+    M["metal-vif-42-0008<br/>firewall, NAT, tc"]
+    P["vif-42-0008<br/>eth0, postgres"]
     U -->|"vh-1042"| M
     W -->|"vh-1042"| M
     M -->|"tap0 veth"| P
@@ -152,15 +152,15 @@ flowchart LR
 
 <h2 id="setup">How an operator sets it up</h2>
 <ol>
-<li>Create a Metal Interface in Desk, or with <code>POST /api/atlas/metal-interfaces</code>. Give the tenant, the Metal Server and, for tenant 0 only, <b>Is Privileged</b>.</li>
-<li>Atlas names it <code>mi-&lt;tenant&gt;-&lt;number&gt;</code> and derives the mesh address. It sends the network request to Metal.</li>
+<li>Create a Virtual Interface in Desk, or with <code>POST /api/atlas/virtual-interfaces</code>. Give the tenant, the Metal Server and, for tenant 0 only, <b>Is Privileged</b>.</li>
+<li>Atlas names it <code>vif-&lt;tenant&gt;-&lt;number&gt;</code> and derives the mesh address. It sends the network request to Metal.</li>
 <li>Metal creates both namespaces and registers the mesh address. The status changes to <code>Active</code>.</li>
 <li>Run the process in the process namespace with systemd:
 <pre><code>[Unit]
 After=metald.service
 
 [Service]
-NetworkNamespacePath=/run/netns/mi-42-0008
+NetworkNamespacePath=/run/netns/vif-42-0008
 ExecStart=/usr/lib/postgresql/17/bin/postgres -D /data/pg
 Restart=on-failure
 RestartSec=5s</code></pre>
@@ -171,7 +171,7 @@ RestartSec=5s</code></pre>
 
 <h3>The Desk form</h3>
 <p>The form follows the Virtual Machine form. Every network field has the same name and label as on a VM, so shared code reads both the same way. The network values are read from Metal. You change them with actions, listed below.</p>
-<pre><code>DocType: Metal Interface
+<pre><code>DocType: Virtual Interface
 ----------------------------------------------------------------------------------------------------
 Current State~                                   | Network Namespace Path~
 [ Data                                         ] | [ Data                                         ]
@@ -223,12 +223,12 @@ Tags
 <p>Left out, because they need a VM: console, Firecracker log, VM journal, start, stop, reboot, pause, resume, snapshot, disk, resize, CPU burst, sleep, SSH keys, metadata, rescue mode, migrate and change kernel.</p>
 
 <h3>Why the number comes from the VM counter</h3>
-<p>Atlas names a VM with a naming series for each tenant: <code>vm-42-0001</code>, <code>vm-42-0002</code>. The mesh address uses that number. If Metal Interfaces had their own <code>mi-42-</code> series, <code>mi-42-0007</code> and <code>vm-42-0007</code> would get the same mesh address. So a Metal Interface takes its number from the <code>vm-42-</code> series and only changes the prefix of its name.</p>
+<p>Atlas names a VM with a naming series for each tenant: <code>vm-42-0001</code>, <code>vm-42-0002</code>. The mesh address uses that number. If Virtual Interfaces had their own <code>vif-42-</code> series, <code>vif-42-0007</code> and <code>vm-42-0007</code> would get the same mesh address. So a Virtual Interface takes its number from the <code>vm-42-</code> series and only changes the prefix of its name.</p>
 
 <h2 id="access">Who can reach it</h2>
 <table>
 <tr><th>Case</th><th>Access</th></tr>
-<tr><td>Tenant 42 Metal Interface</td><td>Tenant 42 VMs and Metal Interfaces only.</td></tr>
+<tr><td>Tenant 42 Virtual Interface</td><td>Tenant 42 VMs and Virtual Interfaces only.</td></tr>
 <tr><td>Tenant 0 with Is Privileged</td><td>Every tenant, in both directions. Only tenant 0 can set the flag. Atlas adds it to the privileged list in host sync, the same as a privileged VM.</td></tr>
 <tr><td>Public IP attached</td><td>The internet, filtered by the firewall.</td></tr>
 <tr><td>Accessible via WireGuard Gateway</td><td>Customer WireGuard tunnels into the tenant, the same as for a VM.</td></tr>
@@ -236,14 +236,14 @@ Tags
 </table>
 
 <h2 id="packet">One packet, end to end</h2>
-<p>A tenant 42 VM on host A connects to a tenant 42 Metal Interface on host B.</p>
+<p>A tenant 42 VM on host A connects to a tenant 42 Virtual Interface on host B.</p>
 <script type="text/mermaid" data-label="The VM on host A sends to the interface address. Host A finds host B with NDP, then sends through WireGuard. Host B delivers through the Metal namespace to the process namespace.">
 sequenceDiagram
   participant V as VM on host A
   participant A as Host A WG Mesh
   participant B as Host B WG Mesh
-  participant M as metal-mi-42-0008
-  participant P as postgres in mi-42-0008
+  participant M as metal-vif-42-0008
+  participant P as postgres in vif-42-0008
   V->>A: TCP to fdaa:1:0:2a::8 port 5432
   A->>B: NDP lookup, host B answers
   A->>B: Packet through WireGuard
@@ -255,11 +255,11 @@ sequenceDiagram
 <h2 id="changes">What changes</h2>
 <table>
 <tr><th>Part</th><th>Now</th><th>Change</th></tr>
-<tr><td>Atlas naming</td><td>One <code>vm-&lt;tenant&gt;-</code> series for each tenant.</td><td>A Metal Interface takes its number from the same series.</td></tr>
-<tr><td>Atlas Metal Interface DocType</td><td>Does not exist.</td><td>New: tenant, Metal Server, privileged flag, routes, firewall, throughput limits, status.</td></tr>
-<tr><td>Atlas host sync</td><td>Sends privileged VM addresses.</td><td>Also sends privileged Metal Interface addresses.</td></tr>
-<tr><td>Atlas WireGuard gateway</td><td>Host sync sends return routes for VMs with <b>Accessible via WireGuard Gateway</b>.</td><td>Also send them for Metal Interfaces with the flag. <b>Network Gateway</b> goes in the Metal network request, the same as for a VM.</td></tr>
-<tr><td>Atlas Public IP Allocation</td><td>Links only a VM. The saved request, validation and jobs need a VM.</td><td>Add an optional Metal Interface link. Change the saved request, validation, reconciliation, detach and the network lock together. Both owners share one set of network operations.</td></tr>
+<tr><td>Atlas naming</td><td>One <code>vm-&lt;tenant&gt;-</code> series for each tenant.</td><td>A Virtual Interface takes its number from the same series.</td></tr>
+<tr><td>Atlas Virtual Interface DocType</td><td>Does not exist.</td><td>New: tenant, Metal Server, privileged flag, routes, firewall, throughput limits, status.</td></tr>
+<tr><td>Atlas host sync</td><td>Sends privileged VM addresses.</td><td>Also sends privileged Virtual Interface addresses.</td></tr>
+<tr><td>Atlas WireGuard gateway</td><td>Host sync sends return routes for VMs with <b>Accessible via WireGuard Gateway</b>.</td><td>Also send them for Virtual Interfaces with the flag. <b>Network Gateway</b> goes in the Metal network request, the same as for a VM.</td></tr>
+<tr><td>Atlas Public IP Allocation</td><td>Links only a VM. The saved request, validation and jobs need a VM.</td><td>Add an optional Virtual Interface link. Change the saved request, validation, reconciliation, detach and the network lock together. Both owners share one set of network operations.</td></tr>
 <tr><td>Metal API</td><td><code>/v1/vms/:id</code> and its <code>/network</code> route.</td><td>One optional field on create, <code>kind: "interface"</code>. No new route.</td></tr>
 <tr><td>Metal user IDs</td><td>One allocator under one lock. Veth names come from the user ID.</td><td>No change. An interface is a VM record, so it shares the allocator.</td></tr>
 <tr><td>Metal namespace setup</td><td>Creates <code>tap0</code> as a TAP device.</td><td>One branch makes <code>tap0</code> a veth. One function writes <code>eth0</code>. Release also deletes the process namespace.</td></tr>
@@ -270,7 +270,7 @@ sequenceDiagram
 <p>The formal models should not change. The lifecycle states and transitions stay the same, and only the implementation behind <code>Runtime</code> differs. Sleep stays off, and an interface has no memory to admit. This reasoning goes to a person for approval before any code.</p>
 
 <h2 id="small">Keep the change small</h2>
-<p>A Metal Interface is the network part of a VM. So every piece reuses the VM code, and nothing gets a second implementation.</p>
+<p>A Virtual Interface is the network part of a VM. So every piece reuses the VM code, and nothing gets a second implementation.</p>
 <table>
 <tr><th>Piece</th><th>Reuse</th></tr>
 <tr><td>Metal record</td><td>A normal VM record with one optional field, <code>kind: "interface"</code>. The same API, store, reconciler, generation number and startup resync. For an interface, the create request does not require compute, disk or image.</td></tr>
@@ -278,7 +278,7 @@ sequenceDiagram
 <tr><td>Metal network</td><td>The same <code>LinuxAllocator</code> steps as a VM: host veth, firewall, routes, NAT, mesh, limits and traffic monitor. See the one branch below.</td></tr>
 <tr><td>Metal lifecycle</td><td>Metal never deletes an interface unless Atlas sends <code>DELETE</code>. At startup it ensures every stored interface. If a namespace exists, Metal repairs inside it and never recreates it.</td></tr>
 <tr><td>Metal user IDs</td><td>Interface records are VM records, so they share the allocator and lock with no change.</td></tr>
-<tr><td>Atlas service</td><td>One base class for network owners, with <code>update_network</code>, <code>get_routes_with</code>, <code>get_routes_without</code>, <code>change_lock</code> and <code>get_information</code>. <code>VirtualMachineService</code> and <code>MetalInterfaceService</code> extend it. These are the only service methods that the public IP service calls.</td></tr>
+<tr><td>Atlas service</td><td>One base class for network owners, with <code>update_network</code>, <code>get_routes_with</code>, <code>get_routes_without</code>, <code>change_lock</code> and <code>get_information</code>. <code>VirtualMachineService</code> and <code>VirtualInterfaceService</code> extend it. These are the only service methods that the public IP service calls.</td></tr>
 <tr><td>Public IPs</td><td>The existing public IP service, for every mode: static direct, provider direct (AWS Elastic IP, Scaleway) and routed IPv6. A provider attach uses the server of the interface. Only a larger direct IPv6 block waits, because the process namespace must own its addresses.</td></tr>
 <tr><td>Desk</td><td>Same dialogs as the VM form for firewall, throughput, routes, public IPs, WireGuard gateway access, privilege and network gateway. They move to one shared script.</td></tr>
 <tr><td>Create and terminate</td><td>Same <code>is_draft</code> and <code>is_terminating</code> reconciliation as a VM.</td></tr>
@@ -289,9 +289,9 @@ sequenceDiagram
 <pre><code>// VM
 ip tuntap add tap0 mode tap user &lt;uid&gt; group &lt;gid&gt;
 
-// Metal Interface
-ip link add tap0 type veth peer name eth0 netns mi-42-0008</code></pre>
-<p>In a VM, the guest agent writes <code>eth0</code> from MMDS. For an interface, one Metal function writes the same values with <code>ip</code> commands, from the same constants and request. So a value cannot drift between the two. Release is the same, and then it also deletes <code>mi-42-0008</code>.</p>
+// Virtual Interface
+ip link add tap0 type veth peer name eth0 netns vif-42-0008</code></pre>
+<p>In a VM, the guest agent writes <code>eth0</code> from MMDS. For an interface, one Metal function writes the same values with <code>ip</code> commands, from the same constants and request. So a value cannot drift between the two. Release is the same, and then it also deletes <code>vif-42-0008</code>.</p>
 
 <h2 id="phases">Phases</h2>
 <script type="text/mermaid" data-label="Phase 1 Metal resource, then phase 2 Atlas DocType, then phase 3 public IPs, then phase 4 docs.">
@@ -308,8 +308,8 @@ flowchart LR
 <p><b>Exit check:</b> on a development host, create an interface and run a process in it with systemd. A same-tenant VM reaches it. Another tenant cannot. A spoofed source drops. A privileged process reaches every tenant. Public IPv4 and IPv6 reach it. The firewall, throughput limit, traffic counters, MSS clamp, proxy NDP and outbound masquerade work. The unit starts again after a host reboot. Delete leaves no namespace, rule or map entry.</p>
 <p><b>Rollback:</b> remove every interface and check the cleanup first. Then downgrade metald. Metal records reject unknown fields, so an old metald cannot read a record with <code>kind</code>. Atlas and metald upgrade together.</p>
 
-<h3>Phase 2: Atlas Metal Interface</h3>
-<p>Host drain refuses a host that has a Metal Interface. This ships first, because an interface cannot move. Then the DocType, the shared naming series, the Metal client, the privileged list, Edit Routes, Edit Firewall, status and delete.</p>
+<h3>Phase 2: Atlas Virtual Interface</h3>
+<p>Host drain refuses a host that has a Virtual Interface. This ships first, because an interface cannot move. Then the DocType, the shared naming series, the Metal client, the privileged list, Edit Routes, Edit Firewall, status and delete.</p>
 <p><b>Exit check:</b> create, use and delete on development. The privileged flag works across tenants.</p>
 
 <h3>Phase 3: public IPs</h3>
@@ -334,8 +334,8 @@ flowchart LR
 <h2 id="limits">What this does not solve</h2>
 <ul>
 <li><b>Process lifecycle.</b> Pilot or the operator owns the systemd unit, logs and deploys.</li>
-<li><b>High availability.</b> A Metal Interface lives on one host. Two hosts cannot answer NDP for one address.</li>
-<li><b>Migration.</b> A Metal Interface does not move. Its disk is local.</li>
+<li><b>High availability.</b> A Virtual Interface lives on one host. Two hosts cannot answer NDP for one address.</li>
+<li><b>Migration.</b> A Virtual Interface does not move. Its disk is local.</li>
 <li><b>Untrusted code.</b> The process shares the host kernel. Start with tenant 0 and System Manager only.</li>
 </ul>
 <div class="note"><p><strong>Hard question:</strong> what happens to a running process if Metal recreates its namespace? The process keeps the old namespace and loses its network. So Metal never recreates a namespace that exists. It repairs inside it, the same as for a VM. On delete, the operator stops the unit first, and Atlas can refuse delete while a process still runs in the namespace.</p></div>
@@ -343,7 +343,7 @@ flowchart LR
 <h2 id="decisions">Decisions</h2>
 <table>
 <tr><th>Decision</th><th>Result</th></tr>
-<tr><td>Name</td><td>Metal Interface. Record <code>mi-42-0008</code>, process namespace <code>mi-42-0008</code>, Metal namespace <code>metal-mi-42-0008</code>.</td></tr>
+<tr><td>Name</td><td>Virtual Interface. Record <code>vif-42-0008</code>, process namespace <code>vif-42-0008</code>, Metal namespace <code>metal-vif-42-0008</code>. The full name "Virtual Interface" means the Atlas record. "veth" means the Linux device.</td></tr>
 <tr><td>Process</td><td>The operator runs it with systemd <code>NetworkNamespacePath</code>. Atlas manages only the network.</td></tr>
 <tr><td>Network</td><td>The same as a VM: tenant, mesh address, privileged flag, public IPs, routes, firewall, throughput, WireGuard gateway access, network gateway. No port mapping.</td></tr>
 <tr><td>Metal</td><td>A VM record with <code>kind: "interface"</code>, a namespace runtime and the same network code with one branch.</td></tr>
