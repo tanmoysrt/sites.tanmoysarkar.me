@@ -327,7 +327,7 @@ flowchart LR
 <tr><td>Downgrading metald with live interfaces can reuse their user IDs.</td><td>Remove interfaces before a downgrade.</td></tr>
 <tr><td>Public IP support needs the full allocation lifecycle, not only a link.</td><td>Change the saved request, validation, jobs and lock together.</td></tr>
 <tr><td>A large direct IPv6 block is routed to the guest, not translated.</td><td>Support <code>/128</code> and routed IPv6 only, for now.</td></tr>
-<tr><td>The first draft said WG Mesh does not check source ownership. It does.</td><td>Corrected. Phase 0 tests a spoofed source.</td></tr>
+<tr><td>The first draft said WG Mesh does not check source ownership. It does.</td><td>Corrected. The phase 1 exit check tests a spoofed source.</td></tr>
 <tr><td>Drain protection came after interfaces were usable.</td><td>Drain refusal ships first in phase 2.</td></tr>
 </table>
 
