@@ -22,7 +22,7 @@ ul { padding-left:20px; } a { color:var(--accent); }
 <body>
 <main>
 <h1>Atlas VM high availability</h1>
-<p class="lead">Plan and overnight status. Last update: 2026-12-08 01:10 IST.</p>
+<p class="lead">Plan and overnight status. Last update: 2026-12-08 02:45 IST.</p>
 
 <h2>Situation</h2>
 <p>Atlas is the regional control plane. It runs in one Firecracker VM on one bare metal host. The VM holds MariaDB, the site files, the encryption key and the Warpgate database.</p>
@@ -85,17 +85,17 @@ ul { padding-left:20px; } a { color:var(--accent); }
 <table>
 <tr><th>#</th><th>Item</th><th>State</th></tr>
 <tr><td>1</td><td>Phase 0: <code>cache_type: Writeback</code> on the Atlas VM drive</td><td class="state done">done</td></tr>
-<tr><td>2</td><td>Phase 0: scheduled MariaDB and site-file backup to object storage</td><td class="state todo">todo</td></tr>
-<tr><td>3</td><td>Phase 1: check DRBD 8.4, Pacemaker, qnetd, SBD and a watchdog on the dev hosts</td><td class="state todo">todo</td></tr>
-<tr><td>4</td><td>Phase 1: build the cluster on 3 dev hosts with a test VM that runs MariaDB</td><td class="state todo">todo</td></tr>
-<tr><td>5</td><td>Phase 1: 10 power-off failover runs, count lost rows, time each step</td><td class="state todo">todo</td></tr>
-<tr><td>6</td><td>Phase 2: disk device setting in atlas-vm, so the drive can use the DRBD device</td><td class="state todo">todo</td></tr>
-<tr><td>7</td><td>Phase 2: host setup script for the Atlas VM cluster, safe to run again</td><td class="state todo">todo</td></tr>
-<tr><td>8</td><td>Phase 2: Atlas Instance DocType, health job, Add Standby action, docs</td><td class="state todo">todo</td></tr>
+<tr><td>2</td><td>Phase 0: scheduled MariaDB and site-file backup to object storage. Pilot already runs daily backups on disk; the offsite bucket is a morning decision.</td><td class="state todo">morning</td></tr>
+<tr><td>3</td><td>Phase 1: check DRBD 8.4, Pacemaker, qnetd, SBD and a watchdog on the dev hosts</td><td class="state done">done</td></tr>
+<tr><td>4</td><td>Phase 1: build the cluster on 3 dev hosts with a test VM that runs MariaDB. Found and fixed: the DRBD fence handler cannot read Pacemaker 3 node state; Ubuntu loads the watchdog after SBD; qdevice timeouts must be below the SBD watchdog timeout.</td><td class="state done">done</td></tr>
+<tr><td>5</td><td>Phase 1: 10 power-off failover runs (kernel reset of the active host during constant writes). 26 to 38 seconds from crash to the first write on the standby. 0 lost acknowledged writes in all 10 runs.</td><td class="state done">done</td></tr>
+<tr><td>6</td><td>Phase 2: <code>[vm] disk_device</code> and <code>create --standby</code> in atlas-vm</td><td class="state done">done</td></tr>
+<tr><td>7</td><td>Phase 2: 3 idempotent host scripts and the firewall ports. End-to-end run through Atlas passes. Also found: the default DRBD resync rate is about 650 KiB/s (9 hours for a full copy); tuned. Open: DNS move on failover.</td><td class="state todo">testing</td></tr>
+<tr><td>8</td><td>Phase 2: Atlas Instance DocType, cluster job, health job, docs. Role swap after failover verified live.</td><td class="state todo">testing</td></tr>
 </table>
 <table>
 <tr><th>Check</th><th>Now</th></tr>
-<tr><td>Failover runs under 120 s with 0 lost rows</td><td>0 of 10</td></tr>
+<tr><td>Failover runs under 120 s with 0 lost rows</td><td>10 of 10</td></tr>
 </table>
 
 <h2>Sources</h2>
