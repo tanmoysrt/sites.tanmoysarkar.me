@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas VM high availability: plan and overnight status</title>
+<style>
+:root { color-scheme: light dark; --fg:#1d1d1f; --muted:#6b6b70; --line:#e2e2e6; --bg:#fff; --code:#f5f5f7; --accent:#2f6f4f; }
+@media (prefers-color-scheme: dark) { :root { --fg:#e8e8ea; --muted:#9a9aa0; --line:#33333a; --bg:#141416; --code:#1d1d21; --accent:#7cc39b; } }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 system-ui, sans-serif; }
+main { max-width:860px; margin:0 auto; padding:40px 20px 80px; }
+h1 { font-size:28px; margin:0 0 6px; } h2 { font-size:20px; margin:40px 0 10px; border-top:1px solid var(--line); padding-top:24px; }
+p.lead { color:var(--muted); margin:0 0 24px; }
+table { border-collapse:collapse; width:100%; font-size:14px; margin:12px 0; } th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; }
+pre { background:var(--code); padding:14px; overflow-x:auto; font-size:13px; line-height:1.25; border-radius:6px; }
+code { background:var(--code); padding:1px 4px; border-radius:3px; font-size:14px; }
+.state { font-weight:600; } .done { color:var(--accent); } .todo, .morning { color:var(--muted); } .blocked { color:#c0392b; }
+ul { padding-left:20px; } a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+<h1>Atlas VM high availability</h1>
+<p class="lead">Plan and overnight status. Last update: 2026-12-08 01:10 IST.</p>
+
+<h2>Situation</h2>
+<p>Atlas is the regional control plane. It runs in one Firecracker VM on one bare metal host. The VM holds MariaDB, the site files, the encryption key and the Warpgate database.</p>
+<p>When that host dies, Atlas stops, and the data on its disk is gone. There is no second copy.</p>
+<p>We found a second gap. The VM drive used the Firecracker default cache mode, <code>Unsafe</code>. In this mode, the host does not write a guest flush to disk. So one power cut on the host can lose MariaDB commits.</p>
+
+<h2>Goal</h2>
+<ul>
+<li>No committed write is lost when the active host dies.</li>
+<li>Atlas serves again in 2 minutes or less, with no operator.</li>
+<li>Only one Atlas VM writes at a time. Two active copies (split brain) must not occur.</li>
+<li>Hosts, the proxy and other clients need no change.</li>
+</ul>
+
+<h2>Design</h2>
+<pre>┌─ metal-1 ────┐               ┌─ metal-2 ─────┐
+│              │               │               │
+│ ┌──────────┐ │   protocol C  │ ┌───────────┐ │          ┌─ metal-3 ───┐
+│ │ atlas-vm │ │ ┌─────────────┼►│ DRBD      │─┼─┐        │             │
+│ │ running  │ │ │ private LAN │ │ secondary │ │ │ quorum │ ┌─────────┐ │
+│ └──────────┘ │ │             │ └───────────┘ │ └────────┼►│ qnetd   │ │
+│      ▼       │ │             │               │          │ │ no disk │ │
+│ ┌──────────┐ │ │             │ ┌───────────┐ │          │ └─────────┘ │
+│ │ DRBD     │─┼─┘             │ │ atlas-vm  │ │          │             │
+│ │ primary  │ │               │ │ stopped   │ │          └─────────────┘
+│ └──────────┘ │               │ └───────────┘ │
+│              │               │               │
+└──────────────┘               └───────────────┘</pre>
+<table>
+<tr><th>Part</th><th>Job</th></tr>
+<tr><td>DRBD 8.4, protocol C</td><td>Copies each disk write to the standby host. A write finishes only when it is on both disks. DRBD 8.4 is part of the Linux kernel, so no extra module build is needed.</td></tr>
+<tr><td>Pacemaker and Corosync</td><td>Decide which host runs the Atlas VM. They start the VM only on the host where DRBD is primary.</td></tr>
+<tr><td>corosync-qnetd on a third host</td><td>Gives the deciding vote. Two hosts alone cannot tell a dead peer from a cut link.</td></tr>
+<tr><td>SBD with a watchdog</td><td>A host that loses the vote resets itself. The other host waits longer than the reset time before it starts the VM.</td></tr>
+<tr><td>DNS resource in Pacemaker</td><td>Points the Atlas name to the active host. Only the active host runs it. No Atlas job writes DNS, because an old disk copy could change it back.</td></tr>
+<tr><td>Atlas Instance DocType</td><td>Shows each host, its role, cluster state, copy state and sync progress. An Add Standby button replaces a lost host.</td></tr>
+</table>
+
+<h2>How one failover runs</h2>
+<ol>
+<li>metal-1 stops answering. metal-2 and qnetd still have 2 of 3 votes.</li>
+<li>If metal-1 is alive but cut off, it has no vote. SBD resets it.</li>
+<li>After the watchdog wait, Pacemaker promotes DRBD on metal-2 and starts the Atlas VM.</li>
+<li>The DNS resource points the Atlas name to metal-2.</li>
+<li>The VM boots. MariaDB replays its log. Atlas reconnects to every host, because Atlas starts each WireGuard handshake itself.</li>
+<li>When metal-1 comes back, it joins as the standby. DRBD copies only the blocks that changed.</li>
+</ol>
+<p>Time budget (estimate, not measured yet): detect 10 s, watchdog wait 10 s, start 10 s, MariaDB and bench start 30 s, DNS TTL 30 s.</p>
+
+<h2>Limits</h2>
+<ul>
+<li>A failover is a cold boot. RAM and the Redis queue are lost. Atlas jobs resume from committed records.</li>
+<li>A bad write or a deleted record is copied too. A scheduled backup is still needed.</li>
+<li>All hosts are in one region. A region outage is not covered.</li>
+<li>If the witness host dies while one data host is down, Atlas stops until the witness returns.</li>
+</ul>
+
+<h2>Overnight status</h2>
+<p>Development hosts only. No commit, no push. Stop time 09:00 IST.</p>
+<table>
+<tr><th>#</th><th>Item</th><th>State</th></tr>
+<tr><td>1</td><td>Phase 0: <code>cache_type: Writeback</code> on the Atlas VM drive</td><td class="state done">done</td></tr>
+<tr><td>2</td><td>Phase 0: scheduled MariaDB and site-file backup to object storage</td><td class="state todo">todo</td></tr>
+<tr><td>3</td><td>Phase 1: check DRBD 8.4, Pacemaker, qnetd, SBD and a watchdog on the dev hosts</td><td class="state todo">todo</td></tr>
+<tr><td>4</td><td>Phase 1: build the cluster on 3 dev hosts with a test VM that runs MariaDB</td><td class="state todo">todo</td></tr>
+<tr><td>5</td><td>Phase 1: 10 power-off failover runs, count lost rows, time each step</td><td class="state todo">todo</td></tr>
+<tr><td>6</td><td>Phase 2: disk device setting in atlas-vm, so the drive can use the DRBD device</td><td class="state todo">todo</td></tr>
+<tr><td>7</td><td>Phase 2: host setup script for the Atlas VM cluster, safe to run again</td><td class="state todo">todo</td></tr>
+<tr><td>8</td><td>Phase 2: Atlas Instance DocType, health job, Add Standby action, docs</td><td class="state todo">todo</td></tr>
+</table>
+<table>
+<tr><th>Check</th><th>Now</th></tr>
+<tr><td>Failover runs under 120 s with 0 lost rows</td><td>0 of 10</td></tr>
+</table>
+
+<h2>Sources</h2>
+<ul>
+<li><a href="https://linbit.com/drbd-user-guide/users-guide-drbd-8-4/">DRBD 8.4 User Guide</a></li>
+<li><a href="https://clusterlabs.org/projects/pacemaker/doc/2.1/Pacemaker_Explained/html/options.html">Pacemaker cluster options</a></li>
+<li><a href="https://manpages.ubuntu.com/manpages/noble/man8/corosync-qdevice.8.html">corosync-qdevice</a></li>
+<li><a href="https://cocalc.com/github/aos/firecracker/blob/main/docs/api_requests/block-caching.md">Firecracker block caching</a></li>
+<li><a href="https://linbit.com/blog/the-impact-of-network-latency-on-write-performance-when-using-drbd/">LINBIT: network latency and DRBD writes</a></li>
+</ul>
+</main>
+</body>
+</html>
