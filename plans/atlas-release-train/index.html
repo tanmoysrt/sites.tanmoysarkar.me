@@ -44,7 +44,7 @@
 <main>
 <header>
   <h1>Atlas release train</h1>
-  <p>Plan for the release system of <code>frappe/atlas</code>. Status: proposed, waiting for approval to build.</p>
+  <p>Plan for the release system of <code>frappe/atlas</code>. Status: approved. Built in <a href="https://github.com/frappe/atlas/pull/766">frappe/atlas#766</a>.</p>
   <p>All work goes to <code>develop</code>. Each Wednesday a release pull request goes to <code>master</code>, and a person merges it. Urgent fixes ship any day as patch releases from <code>hotfix</code>.</p>
 </header>
 
@@ -104,7 +104,7 @@
   <figcaption>A person merges every change to <code>master</code>. The automation only prepares the pull request.</figcaption>
 </figure>
 <ol>
-  <li><strong>Wednesday 09:00 IST (03:30 UTC).</strong> A scheduled run of the Release workflow starts on <code>develop</code>. It checks that the checks on the <code>develop</code> head passed. Then it makes the branch <code>release/v1.N.0</code> with one cut commit, which has the exact files of <code>develop</code>.</li>
+  <li><strong>Wednesday 09:00 IST (03:30 UTC).</strong> A scheduled run of the Release workflow starts on <code>develop</code>. It makes the branch <code>release/v1.N.0</code> with one cut commit, which has the exact files of <code>develop</code>.</li>
   <li>The workflow opens the pull request <code>chore(release): v1.N.0</code> to <code>master</code>, then starts the tests on the release branch.</li>
   <li>A team member checks the pull request and merges it with a merge commit.</li>
   <li>The push to <code>master</code> starts the release. The workflow tags <code>v1.N.0</code>, builds the host binaries, writes the notes and publishes the GitHub Release.</li>
@@ -127,17 +127,16 @@
 <h2 id="history">Git history without force pushes</h2>
 <p>The plan makes <code>hotfix</code> and <code>master</code> follow <code>develop</code>, but no branch ever gets a force push. The cut commit makes this possible.</p>
 <figure>
-  <svg id="history-diagram" role="img" aria-label="Commit graph. The cut commit on the release branch has the file tree of develop and 3 parents: the master head, the hotfix head and the develop head. Master merges the release pull request with a merge commit, tagged v1.2.0. Hotfix then fast-forwards to that merge commit."></svg>
-  <figcaption>The cut commit has 3 parents. So <code>master</code> and <code>hotfix</code> both contain all earlier history, and a fast-forward is always possible.</figcaption>
+  <svg id="history-diagram" role="img" aria-label="Commit graph. The cut commit on the release branch has the file tree of develop and 2 parents: the hotfix head and the develop head. Master merges the release pull request with a merge commit, tagged v1.2.0. Hotfix then fast-forwards to that merge commit."></svg>
+  <figcaption>The cut commit has 2 parents. <code>hotfix</code> always contains <code>master</code>, so <code>master</code> merges the cut cleanly, and <code>hotfix</code> can fast-forward to the result.</figcaption>
 </figure>
 <p>The workflow makes the cut commit with <code>git commit-tree</code>:</p>
 <pre>tree=$(git rev-parse origin/develop^{tree})
-cut=$(git commit-tree "$tree" -p origin/master -p origin/hotfix -p origin/develop \
+cut=$(git commit-tree "$tree" -p origin/hotfix -p origin/develop \
   -m "chore(release): Cut v1.2.0 from develop")</pre>
 <ul>
   <li>The files are exactly the files of <code>develop</code>. Git does not merge them, so a conflict cannot happen.</li>
-  <li>The <code>master</code> parent makes the pull request merge cleanly.</li>
-  <li>The <code>hotfix</code> parent lets <code>hotfix</code> fast-forward after the merge. The workflow token cannot start workflows, so this push does not start a second release.</li>
+  <li>The <code>hotfix</code> parent lets <code>master</code> merge the cut cleanly and lets <code>hotfix</code> fast-forward after the merge. The fast-forward starts the Release workflow, but the workflow does nothing for a commit that already has a tag.</li>
   <li>The <code>develop</code> parent lets GitHub find the original pull requests and their authors for the release notes.</li>
 </ul>
 
@@ -170,8 +169,8 @@ cut=$(git commit-tree "$tree" -p origin/master -p origin/hotfix -p origin/develo
 <h3>3. A fix exists only on hotfix</h3>
 <p>Failure path: somebody writes a fix directly on <code>hotfix</code>. The next cut takes the files of <code>develop</code>, so the fix goes away. Fix: the required check "From develop" stops such a pull request. The Wednesday run checks <code>hotfix</code> again before the cut and stops if a commit does not come from <code>develop</code>.</p>
 
-<h3>4. A broken develop on Wednesday</h3>
-<p>If a check failed on the <code>develop</code> head, the run stops before it makes the branch. A person fixes <code>develop</code> and starts the run by hand.</p>
+<h3>4. Pushes that change workflow files</h3>
+<p><code>GITHUB_TOKEN</code> cannot push a commit that changes a file in <code>.github/workflows</code>, even a commit that already exists. So the cut, the <code>hotfix</code> fast-forward and the merge into the release branch use the write deploy key <code>RELEASE_DEPLOY_KEY</code>. A push with the deploy key starts workflows, so the tests run again on the release pull request after a patch merges into it. The <code>hotfix</code> ruleset has a bypass for the deploy key.</p>
 
 <h2 id="changes">Changes</h2>
 <div class="table-wrap">
@@ -179,10 +178,10 @@ cut=$(git commit-tree "$tree" -p origin/master -p origin/hotfix -p origin/develo
   <tr><th>Change</th><th>Kind</th><th>Job</th></tr>
   <tr><td><code>.github/workflows/release.yml</code></td><td>workflow</td><td>A Wednesday schedule and a manual start prepare the release pull request. A push to <code>master</code> releases a minor version and fast-forwards <code>hotfix</code>. A push to <code>hotfix</code> releases a patch and updates the open release pull request.</td></tr>
   <tr><td>"From develop" check</td><td>workflow</td><td>Fails a pull request to <code>hotfix</code> that has a commit without a source commit on <code>develop</code>.</td></tr>
-  <tr><td><code>host_binary_release.py --bump minor|patch</code></td><td>script</td><td>Gives a changed binary a patch version in a patch release.</td></tr>
+  <tr><td><code>host_binary_release.py</code></td><td>script</td><td>Gives a changed binary a patch version when the release tag is a patch, such as <code>v1.2.1</code>.</td></tr>
   <tr><td><code>.mergify.yml</code></td><td>config</td><td>Backport, queue and close rules use <code>hotfix</code>. Mergify closes every pull request to <code>master</code> that is not a release pull request.</td></tr>
   <tr><td>Label <code>backport master</code> → <code>backport hotfix</code></td><td>GitHub</td><td>A rename, so open pull requests keep their label.</td></tr>
-  <tr><td>Ruleset <code>hotfix</code></td><td>GitHub</td><td>The rules of today's <code>master</code> ruleset: required checks plus "From develop", Mergify bypass for the queue. A GitHub Actions bypass for the fast-forward.</td></tr>
+  <tr><td>Ruleset <code>hotfix</code></td><td>GitHub</td><td>The rules of today's <code>master</code> ruleset: required checks plus "From develop", Mergify bypass for the queue. A deploy key bypass for the fast-forward.</td></tr>
   <tr><td>Ruleset <code>master</code></td><td>GitHub</td><td>Merge commits only. Required checks. No bypass for Mergify or GitHub Actions.</td></tr>
   <tr><td><code>tests.yml</code></td><td>workflow</td><td>Runs on a push to <code>hotfix</code>, and can be started by the Release workflow.</td></tr>
   <tr><td><code>docs/develop/index.md</code></td><td>docs</td><td>Rewrites "Choose a target branch" and "Release".</td></tr>
@@ -197,8 +196,8 @@ cut=$(git commit-tree "$tree" -p origin/master -p origin/hotfix -p origin/develo
 
 <h2 id="plan">Build order and checks</h2>
 <ol>
-  <li>One pull request on <code>develop</code>: the Release workflow, the "From develop" check, <code>--bump</code>, the Mergify config, <code>tests.yml</code> and the docs.</li>
-  <li>After the merge, with the <code>gh</code> CLI: create <code>hotfix</code> at the <code>master</code> head, create the <code>hotfix</code> ruleset, change the <code>master</code> ruleset and rename the label.</li>
+  <li>One pull request on <code>develop</code>: the Release workflow, the "From develop" check, the patch bump of host binaries, the Mergify config, <code>tests.yml</code> and the docs.</li>
+  <li>After the merge, with the <code>gh</code> CLI: create <code>hotfix</code> at the <code>master</code> head, create the <code>hotfix</code> ruleset, change the <code>master</code> ruleset and replace the <code>backport master</code> label with <code>backport hotfix</code>.</li>
   <li>Start the weekly run by hand once. Check that it opens the release pull request and that the tests run on it.</li>
   <li>Merge that pull request. Check that <code>v1.2.0</code> is published with the 2 binaries and <code>host-binaries.json</code>, and that <code>hotfix</code> moved to the <code>master</code> head.</li>
   <li>Backport one small fix. Check that <code>v1.2.1</code> is published.</li>
@@ -294,12 +293,11 @@ cut=$(git commit-tree "$tree" -p origin/master -p origin/hotfix -p origin/develo
     dot(d, 150, 290, muted, "v1.1.0", true);
     dot(d, 330, 290, warn, "v1.1.1", true);
 
-    arrow(d, 160, 205, 512, 136, null, { color: accent });
     arrow(d, 340, 284, 512, 140, null, { color: accent });
     arrow(d, 520, 60, 520, 120, null, { color: accent });
     dot(d, 520, 130, accent);
     text(d.svg, 540, 120, "cut commit: files of develop", { size: 12, color: accent });
-    text(d.svg, 540, 136, "parents: master, hotfix, develop", { size: 12, color: accent });
+    text(d.svg, 540, 136, "parents: hotfix, develop", { size: 12, color: accent });
 
     arrow(d, 528, 136, 662, 204, null, { color: ok });
     dot(d, 670, 210, ok, "v1.2.0", true);
