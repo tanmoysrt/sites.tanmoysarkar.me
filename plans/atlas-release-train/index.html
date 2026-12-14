@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas Release Train</title>
+<meta name="description" content="Plan for the Atlas release system: develop for all work, a weekly release pull request to master that a person merges, and patch releases from a hotfix branch.">
+<script src="https://cdn.jsdelivr.net/npm/roughjs@4.6.6/bundled/rough.js"></script>
+<style>
+  :root {
+    --text: #1f2328;
+    --muted: #5d6670;
+    --line: #d6dbe0;
+    --soft: #f5f6f8;
+    --accent: #2b62d9;
+    --warn: #b4441f;
+    --ok: #2f7d4f;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #fff; color: var(--text); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 48px 16px 96px; }
+  header p { color: var(--muted); margin: 4px 0; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 22px; margin: 56px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 28px 0 8px; }
+  p, li { max-width: 72ch; }
+  code { font-family: var(--mono); font-size: 0.88em; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
+  pre { font-family: var(--mono); font-size: 13px; background: var(--soft); padding: 12px 14px; border-radius: 6px; overflow-x: auto; line-height: 1.5; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 12px 0; }
+  th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); font-size: 13px; }
+  .table-wrap { overflow-x: auto; }
+  .note { border-left: 3px solid var(--line); padding: 2px 0 2px 14px; color: var(--muted); }
+  .decided { border-left: 3px solid var(--ok); padding: 2px 0 2px 14px; }
+  figure { margin: 20px 0 28px; overflow-x: auto; }
+  figure svg { width: 100%; min-width: 640px; height: auto; display: block; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  nav ol { columns: 2; font-size: 14px; padding-left: 20px; }
+  @media (max-width: 640px) { nav ol { columns: 1; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Atlas release train</h1>
+  <p>Plan for the release system of <code>frappe/atlas</code>. Status: proposed, waiting for approval to build.</p>
+  <p>All work goes to <code>develop</code>. Each Wednesday a release pull request goes to <code>master</code>, and a person merges it. Urgent fixes ship any day as patch releases from <code>hotfix</code>.</p>
+</header>
+
+<nav>
+  <ol>
+    <li><a href="#today">The system today</a></li>
+    <li><a href="#decisions">Decisions</a></li>
+    <li><a href="#branches">Branches</a></li>
+    <li><a href="#weekly">Weekly release</a></li>
+    <li><a href="#fix">Patch release</a></li>
+    <li><a href="#history">Git history without force pushes</a></li>
+    <li><a href="#rules">Rules that must stay true</a></li>
+    <li><a href="#versions">Versions</a></li>
+    <li><a href="#hard">Hard parts</a></li>
+    <li><a href="#changes">Changes</a></li>
+    <li><a href="#options">Other options</a></li>
+    <li><a href="#plan">Build order and checks</a></li>
+  </ol>
+</nav>
+
+<h2 id="today">The system today</h2>
+<p>Today, all pull requests merge into <code>develop</code> with squash. A pull request with the <code>backport master</code> label goes to <code>master</code> as a Mergify backport. A person starts the <strong>Release</strong> workflow by hand. The workflow tags the <code>master</code> head with the next minor version, such as <code>v1.1.0</code>. It also builds <code>metald</code> and the WG Mesh CLI and attaches them to the GitHub Release.</p>
+<p>This system has 2 problems:</p>
+<ul>
+  <li>Nothing ships on a fixed schedule. A release happens only when somebody remembers to start it.</li>
+  <li>An urgent fix has no separate path. It must wait for the next minor release, and that release also contains everything else on <code>master</code>.</li>
+</ul>
+<p class="note">Today <code>master</code> and <code>develop</code> differ by only 2 files (<code>.guard/config.toml</code> and <code>.guard/rules.md</code>, 98 lines). So in practice, almost all of <code>develop</code> already reaches <code>master</code>.</p>
+
+<h2 id="decisions">Decisions</h2>
+<div class="decided">
+<ul>
+  <li>Every change merges into <code>develop</code> first. Nobody can skip this step.</li>
+  <li>For an early release, a fix is then backported from <code>develop</code> to <code>hotfix</code>.</li>
+  <li>Automation never merges into <code>master</code>. A GitHub Actions run only opens the release pull request. A team member checks it and merges it.</li>
+  <li>A merge into <code>master</code> or <code>hotfix</code> always makes a new release.</li>
+  <li>The release pull request opens each Wednesday at 09:00.</li>
+  <li>A release from <code>master</code> increases the minor version. A release from <code>hotfix</code> increases the patch version.</li>
+  <li>When a patch merges into <code>hotfix</code> and a release pull request is open, the patch also goes into that pull request.</li>
+</ul>
+</div>
+
+<h2 id="branches">Branches</h2>
+<div class="table-wrap">
+<table>
+  <tr><th>Branch</th><th>Gets</th><th>Merged by</th><th>Makes</th></tr>
+  <tr><td><code>develop</code></td><td>All pull requests, with squash</td><td>The author, after review</td><td>Nothing</td></tr>
+  <tr><td><code>release/v1.N.0</code></td><td>The Wednesday cut of <code>develop</code>, and any later patches</td><td>GitHub Actions makes it</td><td>The release pull request to <code>master</code></td></tr>
+  <tr><td><code>master</code></td><td>Only the release pull request, with a merge commit</td><td>A team member</td><td>A minor release, <code>v1.N.0</code></td></tr>
+  <tr><td><code>hotfix</code></td><td>Only backports of commits that are on <code>develop</code></td><td>The Mergify queue</td><td>A patch release, <code>v1.N.x</code></td></tr>
+</table>
+</div>
+
+<h2 id="weekly">Weekly release</h2>
+<figure>
+  <svg id="weekly-diagram" role="img" aria-label="Weekly release. On Wednesday at 09:00 IST, GitHub Actions cuts develop into a release branch and opens a pull request to master. A team member reviews and merges it. The push to master tags v1.N.0 and publishes the GitHub Release. Then hotfix fast-forwards to master."></svg>
+  <figcaption>A person merges every change to <code>master</code>. The automation only prepares the pull request.</figcaption>
+</figure>
+<ol>
+  <li><strong>Wednesday 09:00 IST (03:30 UTC).</strong> A scheduled run of the Release workflow starts on <code>develop</code>. It checks that the checks on the <code>develop</code> head passed. Then it makes the branch <code>release/v1.N.0</code> with one cut commit, which has the exact files of <code>develop</code>.</li>
+  <li>The workflow opens the pull request <code>chore(release): v1.N.0</code> to <code>master</code>, then starts the tests on the release branch.</li>
+  <li>A team member checks the pull request and merges it with a merge commit.</li>
+  <li>The push to <code>master</code> starts the release. The workflow tags <code>v1.N.0</code>, builds the host binaries, writes the notes and publishes the GitHub Release.</li>
+  <li>Then the workflow fast-forwards <code>hotfix</code> to <code>master</code>. The next patch starts from the new release.</li>
+</ol>
+<p class="note">GitHub can start a scheduled run some minutes late when it is busy. A person can also start the same run by hand from the Actions tab.</p>
+
+<h2 id="fix">Patch release</h2>
+<figure>
+  <svg id="fix-diagram" role="img" aria-label="Patch release. A fix merges into develop with the backport hotfix label. Mergify opens a backport pull request to hotfix. The From develop check makes sure the commit came from develop. The Mergify queue merges it. The push to hotfix tags v1.N.1 and publishes the release. If a release pull request is open, the workflow merges hotfix into the release branch."></svg>
+  <figcaption>The fix is always on <code>develop</code> first. The backport only makes it ship earlier.</figcaption>
+</figure>
+<ol>
+  <li>The author merges the fix into <code>develop</code> with the <code>backport hotfix</code> label.</li>
+  <li>Mergify opens the backport pull request to <code>hotfix</code>. The new required check "From develop" makes sure that each commit came from <code>develop</code>.</li>
+  <li>The Mergify queue merges the backport. The push to <code>hotfix</code> tags <code>v1.N.1</code> and publishes the release.</li>
+  <li>If a release pull request is open, the workflow merges <code>hotfix</code> into its branch and starts its tests again. See <a href="#hard">hard part 2</a>.</li>
+</ol>
+
+<h2 id="history">Git history without force pushes</h2>
+<p>The plan makes <code>hotfix</code> and <code>master</code> follow <code>develop</code>, but no branch ever gets a force push. The cut commit makes this possible.</p>
+<figure>
+  <svg id="history-diagram" role="img" aria-label="Commit graph. The cut commit on the release branch has the file tree of develop and 3 parents: the master head, the hotfix head and the develop head. Master merges the release pull request with a merge commit, tagged v1.2.0. Hotfix then fast-forwards to that merge commit."></svg>
+  <figcaption>The cut commit has 3 parents. So <code>master</code> and <code>hotfix</code> both contain all earlier history, and a fast-forward is always possible.</figcaption>
+</figure>
+<p>The workflow makes the cut commit with <code>git commit-tree</code>:</p>
+<pre>tree=$(git rev-parse origin/develop^{tree})
+cut=$(git commit-tree "$tree" -p origin/master -p origin/hotfix -p origin/develop \
+  -m "chore(release): Cut v1.2.0 from develop")</pre>
+<ul>
+  <li>The files are exactly the files of <code>develop</code>. Git does not merge them, so a conflict cannot happen.</li>
+  <li>The <code>master</code> parent makes the pull request merge cleanly.</li>
+  <li>The <code>hotfix</code> parent lets <code>hotfix</code> fast-forward after the merge. The workflow token cannot start workflows, so this push does not start a second release.</li>
+  <li>The <code>develop</code> parent lets GitHub find the original pull requests and their authors for the release notes.</li>
+</ul>
+
+<h2 id="rules">Rules that must stay true</h2>
+<ul>
+  <li>Every commit on <code>hotfix</code> is a cherry-pick of a commit on <code>develop</code>. This assumes that Mergify and <code>git cherry-pick -x</code> add the line <code>(cherry picked from commit X)</code>. I checked this on real history: all 241 non-merge commits that came to <code>master</code> since 2026-11-14 have the line, and all 241 source commits are on <code>develop</code>.</li>
+  <li><code>master</code> changes only when a person merges a release pull request.</li>
+  <li>Each release has one immutable tag. Immutable releases are on, so nobody can move or delete a published tag.</li>
+  <li>A fix that is in a patch release is also in the next minor release.</li>
+</ul>
+
+<h2 id="versions">Versions</h2>
+<div class="table-wrap">
+<table>
+  <tr><th>Event</th><th>Atlas version</th><th>Changed host binary</th></tr>
+  <tr><td>Merge of the release pull request into <code>master</code></td><td><code>v1.1.0</code> → <code>v1.2.0</code></td><td>Minor, such as <code>v1.0.0</code> → <code>v1.1.0</code></td></tr>
+  <tr><td>Merge of a backport into <code>hotfix</code></td><td><code>v1.2.0</code> → <code>v1.2.1</code></td><td>Patch, such as <code>v1.1.0</code> → <code>v1.1.1</code></td></tr>
+</table>
+</div>
+<p>The workflow takes the highest tag by version number, from the tags that the branch head contains. It does not use <code>git describe</code>, because <code>git describe</code> takes the nearest tag in the graph, not the highest version. A host binary keeps its version when its source does not change.</p>
+
+<h2 id="hard">Hard parts</h2>
+<h3>1. Tests on the release pull request</h3>
+<p>GitHub does not start workflows for a pull request that the workflow token opens. Then the required checks never run, and nobody can merge the pull request. Fix: add <code>workflow_dispatch</code> to <code>tests.yml</code>, and let the Release workflow start the tests on the release branch. The check runs then attach to the head commit of the pull request.</p>
+
+<h3>2. A patch merges while the release pull request is open</h3>
+<p>Failure path: on Wednesday, the cut makes <code>release/v1.2.0</code>. On Thursday, a fix merges into <code>develop</code>, and its backport releases <code>v1.1.1</code>. If nothing else happens, <code>v1.2.0</code> does not have the fix, so the fix goes away again in the next release.</p>
+<p>Fix: after each patch release, the workflow finds the open release pull request and runs <code>git merge hotfix</code> on its branch. Then it pushes the branch and starts the tests again. The merge keeps <code>hotfix</code> as a parent, so the fast-forward after the release still works. If the merge has a conflict, the workflow pushes nothing. It comments on the pull request with the commit that failed, and a person fixes the branch.</p>
+
+<h3>3. A fix exists only on hotfix</h3>
+<p>Failure path: somebody writes a fix directly on <code>hotfix</code>. The next cut takes the files of <code>develop</code>, so the fix goes away. Fix: the required check "From develop" stops such a pull request. The Wednesday run checks <code>hotfix</code> again before the cut and stops if a commit does not come from <code>develop</code>.</p>
+
+<h3>4. A broken develop on Wednesday</h3>
+<p>If a check failed on the <code>develop</code> head, the run stops before it makes the branch. A person fixes <code>develop</code> and starts the run by hand.</p>
+
+<h2 id="changes">Changes</h2>
+<div class="table-wrap">
+<table>
+  <tr><th>Change</th><th>Kind</th><th>Job</th></tr>
+  <tr><td><code>.github/workflows/release.yml</code></td><td>workflow</td><td>A Wednesday schedule and a manual start prepare the release pull request. A push to <code>master</code> releases a minor version and fast-forwards <code>hotfix</code>. A push to <code>hotfix</code> releases a patch and updates the open release pull request.</td></tr>
+  <tr><td>"From develop" check</td><td>workflow</td><td>Fails a pull request to <code>hotfix</code> that has a commit without a source commit on <code>develop</code>.</td></tr>
+  <tr><td><code>host_binary_release.py --bump minor|patch</code></td><td>script</td><td>Gives a changed binary a patch version in a patch release.</td></tr>
+  <tr><td><code>.mergify.yml</code></td><td>config</td><td>Backport, queue and close rules use <code>hotfix</code>. Mergify closes every pull request to <code>master</code> that is not a release pull request.</td></tr>
+  <tr><td>Label <code>backport master</code> → <code>backport hotfix</code></td><td>GitHub</td><td>A rename, so open pull requests keep their label.</td></tr>
+  <tr><td>Ruleset <code>hotfix</code></td><td>GitHub</td><td>The rules of today's <code>master</code> ruleset: required checks plus "From develop", Mergify bypass for the queue. A GitHub Actions bypass for the fast-forward.</td></tr>
+  <tr><td>Ruleset <code>master</code></td><td>GitHub</td><td>Merge commits only. Required checks. No bypass for Mergify or GitHub Actions.</td></tr>
+  <tr><td><code>tests.yml</code></td><td>workflow</td><td>Runs on a push to <code>hotfix</code>, and can be started by the Release workflow.</td></tr>
+  <tr><td><code>docs/develop/index.md</code></td><td>docs</td><td>Rewrites "Choose a target branch" and "Release".</td></tr>
+</table>
+</div>
+
+<h2 id="options">Other options</h2>
+<ul>
+  <li><strong>Cut on Wednesday, promote one week later.</strong> The code gets one week of tests on <code>hotfix</code> first. But <code>hotfix</code> then holds code that is not released yet, so a patch cannot come from it.</li>
+  <li><strong>Copy the branches with a force push.</strong> The script is simpler, but it rewrites history and needs a force-push bypass on <code>master</code> and <code>hotfix</code>.</li>
+</ul>
+
+<h2 id="plan">Build order and checks</h2>
+<ol>
+  <li>One pull request on <code>develop</code>: the Release workflow, the "From develop" check, <code>--bump</code>, the Mergify config, <code>tests.yml</code> and the docs.</li>
+  <li>After the merge, with the <code>gh</code> CLI: create <code>hotfix</code> at the <code>master</code> head, create the <code>hotfix</code> ruleset, change the <code>master</code> ruleset and rename the label.</li>
+  <li>Start the weekly run by hand once. Check that it opens the release pull request and that the tests run on it.</li>
+  <li>Merge that pull request. Check that <code>v1.2.0</code> is published with the 2 binaries and <code>host-binaries.json</code>, and that <code>hotfix</code> moved to the <code>master</code> head.</li>
+  <li>Backport one small fix. Check that <code>v1.2.1</code> is published.</li>
+</ol>
+<p class="note">Not in scope: deploys, which use the release tags, a test period before release and arm64 binaries. After this change, the <code>master</code> head gets patches only on the next Wednesday. Anything that deploys from the <code>master</code> head and not from a tag would miss them.</p>
+</main>
+
+<script>
+(function () {
+  const ink = "#1f2328", muted = "#5d6670", accent = "#2b62d9", ok = "#2f7d4f", warn = "#b4441f";
+  const ns = "http://www.w3.org/2000/svg";
+  let seed = 11;
+
+  function setup(id, width, height) {
+    const svg = document.getElementById(id);
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    return { svg, rc: rough.svg(svg) };
+  }
+  function text(svg, x, y, value, options = {}) {
+    const node = document.createElementNS(ns, "text");
+    node.setAttribute("x", x);
+    node.setAttribute("y", y);
+    node.setAttribute("fill", options.color || ink);
+    node.setAttribute("font-size", options.size || 13);
+    node.setAttribute("font-family", options.mono ? "ui-monospace, Menlo, monospace" : "-apple-system, Segoe UI, sans-serif");
+    node.setAttribute("text-anchor", options.anchor || "start");
+    if (options.weight) node.setAttribute("font-weight", options.weight);
+    node.textContent = value;
+    svg.appendChild(node);
+  }
+  function box(d, x, y, width, height, title, lines = [], options = {}) {
+    d.svg.appendChild(d.rc.rectangle(x, y, width, height, { stroke: options.stroke || ink, strokeWidth: 1.2, roughness: 1.1, seed: seed++ }));
+    text(d.svg, x + 12, y + 22, title, { weight: 600, size: 14, color: options.stroke || ink });
+    lines.forEach((line, index) => text(d.svg, x + 12, y + 42 + index * 17, line, { mono: true, size: 11.5, color: muted }));
+  }
+  function arrow(d, x1, y1, x2, y2, label, options = {}) {
+    const color = options.color || ink;
+    d.svg.appendChild(d.rc.line(x1, y1, x2, y2, { stroke: color, strokeWidth: 1.2, roughness: 0.8, seed: seed++, strokeLineDash: options.dash ? [6, 5] : undefined }));
+    const angle = Math.atan2(y2 - y1, x2 - x1), size = 9;
+    const left = [x2 - size * Math.cos(angle - 0.4), y2 - size * Math.sin(angle - 0.4)];
+    const right = [x2 - size * Math.cos(angle + 0.4), y2 - size * Math.sin(angle + 0.4)];
+    d.svg.appendChild(d.rc.linearPath([left, [x2, y2], right], { stroke: color, strokeWidth: 1.2, roughness: 0.5, seed: seed++ }));
+    if (label) text(d.svg, options.labelX ?? (x1 + x2) / 2, options.labelY ?? (y1 + y2) / 2 - 7, label, { size: 12, color: options.labelColor || muted, anchor: options.anchor || "middle" });
+  }
+  function dot(d, x, y, color, label, below) {
+    d.svg.appendChild(d.rc.circle(x, y, 18, { stroke: color, fill: color, fillStyle: "solid", roughness: 0.6, seed: seed++ }));
+    if (label) text(d.svg, x, below ? y + 28 : y - 16, label, { size: 11.5, mono: true, color: muted, anchor: "middle" });
+  }
+
+  {
+    const d = setup("weekly-diagram", 860, 250);
+    box(d, 10, 30, 160, 70, "develop", ["all PRs, squash"]);
+    box(d, 230, 30, 190, 70, "release/v1.N.0", ["PR by GitHub Actions"], { stroke: accent });
+    box(d, 480, 30, 160, 70, "master", ["a person merges"], { stroke: ok });
+    box(d, 700, 30, 150, 70, "tag v1.N.0", ["GitHub Release"]);
+    box(d, 480, 160, 160, 70, "hotfix", ["= master again"]);
+    arrow(d, 170, 65, 228, 65, "Wed 09:00", { labelY: 22 });
+    text(d.svg, 199, 122, "cut", { size: 12, color: muted, anchor: "middle" });
+    arrow(d, 420, 65, 478, 65, "review", { labelY: 22 });
+    text(d.svg, 449, 122, "merge", { size: 12, color: muted, anchor: "middle" });
+    arrow(d, 640, 65, 698, 65, "release", { labelY: 22 });
+    arrow(d, 560, 100, 560, 158, "fast-forward", { labelX: 572, labelY: 134, anchor: "start" });
+  }
+
+  {
+    const d = setup("fix-diagram", 860, 250);
+    box(d, 10, 30, 160, 70, "develop", ["fix merged first"]);
+    box(d, 230, 30, 190, 70, "backport PR", ["check: From develop"], { stroke: accent });
+    box(d, 480, 30, 160, 70, "hotfix", ["Mergify queue merges"], { stroke: ok });
+    box(d, 700, 30, 150, 70, "tag v1.N.1", ["GitHub Release"]);
+    box(d, 480, 160, 190, 70, "release/v1.(N+1).0", ["if the PR is open"], { stroke: accent });
+    arrow(d, 170, 65, 228, 65, "backport hotfix", { labelY: 22 });
+    arrow(d, 420, 65, 478, 65, "merge", { labelY: 22 });
+    arrow(d, 640, 65, 698, 65, "release", { labelY: 22 });
+    arrow(d, 560, 100, 560, 158, "git merge hotfix", { labelX: 572, labelY: 134, anchor: "start", dash: true });
+  }
+
+  {
+    const d = setup("history-diagram", 860, 330);
+    const lanes = { develop: 50, release: 130, master: 210, hotfix: 290 };
+    Object.entries(lanes).forEach(([name, y]) => text(d.svg, 10, y + 5, name, { mono: true, size: 13, weight: 600 }));
+
+    d.svg.appendChild(d.rc.line(130, 50, 560, 50, { stroke: muted, roughness: 0.6, seed: seed++ }));
+    d.svg.appendChild(d.rc.line(130, 210, 700, 210, { stroke: ok, roughness: 0.6, seed: seed++ }));
+    d.svg.appendChild(d.rc.line(130, 290, 330, 290, { stroke: muted, roughness: 0.6, seed: seed++ }));
+    d.svg.appendChild(d.rc.line(330, 50, 330, 290, { stroke: muted, roughness: 0.6, seed: seed++, strokeLineDash: [5, 5] }));
+    text(d.svg, 338, 255, "cherry-pick -x", { size: 11.5, color: muted });
+
+    dot(d, 150, 50, muted, "d1");
+    dot(d, 330, 50, muted, "fix");
+    dot(d, 520, 50, muted, "d4");
+    dot(d, 150, 210, ok, "v1.1.0", true);
+    dot(d, 150, 290, muted, "v1.1.0", true);
+    dot(d, 330, 290, warn, "v1.1.1", true);
+
+    arrow(d, 160, 205, 512, 136, null, { color: accent });
+    arrow(d, 340, 284, 512, 140, null, { color: accent });
+    arrow(d, 520, 60, 520, 120, null, { color: accent });
+    dot(d, 520, 130, accent);
+    text(d.svg, 540, 120, "cut commit: files of develop", { size: 12, color: accent });
+    text(d.svg, 540, 136, "parents: master, hotfix, develop", { size: 12, color: accent });
+
+    arrow(d, 528, 136, 662, 204, null, { color: ok });
+    dot(d, 670, 210, ok, "v1.2.0", true);
+    text(d.svg, 690, 190, "a person merges", { size: 12, color: ok });
+
+    arrow(d, 340, 300, 662, 222, "hotfix fast-forwards here", { color: muted, dash: true, labelX: 520, labelY: 300 });
+  }
+})();
+</script>
+</body>
+</html>
