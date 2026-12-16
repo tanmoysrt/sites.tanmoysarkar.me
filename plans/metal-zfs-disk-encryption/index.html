@@ -69,7 +69,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <main>
 <h1>Metal ZFS disk encryption</h1>
 <p class="lead">Each Metal host keeps its VM data in encrypted ZFS datasets. When a disk leaves the server, nobody can read the VM disks, images or VM records on it. At boot, the TPM unlocks the data. When the host has no TPM, or the TPM cannot unlock, Atlas unlocks it through AWS KMS. No person takes part.</p>
-<p><span class="status">Built, in review</span> <span class="status">Tested on 3 development hosts</span> <span class="status">December 2026</span></p>
+<p><span class="status">Built, in review</span> <span class="status">Tested on 3 development hosts and a reboot</span> <span class="status">December 2026</span></p>
 
 <div class="glance">
 <div><b>Encrypts</b><span>VM disks, images, kernels, VM records, guest memory</span></div>
@@ -168,7 +168,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <tr><td>Real KMS unlock, on a test pool and a second metald</td><td>A locked host got the key through real KMS Decrypt. The KMS copy of another server, and a Stopped server, did not.</td></tr>
 <tr><td>Credential check on save, with real KMS</td><td>The correct values were accepted. A wrong access key, the public key of another key, and a public key that is not Base64 were refused.</td></tr>
 <tr><td>3 development hosts encrypted in place</td><td>All 17 VMs came back on the encrypted disks. VM downtime was 518 s, 688 s and 381 s, mostly the copy of about 50 GB on each host.</td></tr>
-<tr><td>Reboot of a host without a TPM</td><td id="reboot-result">Running now. The result follows here.</td></tr>
+<tr><td>Reboot of a host without a TPM</td><td id="reboot-result">No person took part. metald started locked, and Atlas unlocked the data through KMS 3 s later. systemd started metald again 5 s after that, and all 6 VMs ran. The full reboot took about 4.5 minutes, most of it the server boot. A first run found a bug: on a host with an older unit (<code>Restart=on-failure</code>), metald did not start again after the unlock. metald now exits with code 1 after the unlock, so both unit versions start it again.</td></tr>
 </table>
 <p>The development hosts have no TPM, so a TPM unlock on real hardware is not tested yet.</p>
 
