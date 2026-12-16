@@ -75,7 +75,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <div><b>Encrypts</b><span>VM disks, images and guest memory, with AES-256-GCM</span></div>
 <div><b>Daily unlock</b><span>The TPM of the server, when metald starts</span></div>
 <div><b>Backup unlock</b><span>AWS KMS, through Atlas and the metald API</span></div>
-<div><b>Scope</b><span>Hosts with a TPM. One key for each host</span></div>
+<div><b>Scope</b><span>Best effort: every host with a TPM</span></div>
 </div>
 
 <nav><ol>
@@ -103,11 +103,9 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <ul class="rules">
 <li>Customer data on a disk that leaves its server cannot be read without the TPM of that server or a KMS Decrypt call.</li>
 <li>The host never holds AWS credentials. Atlas calls KMS Decrypt. An authorized operator can do it by hand when Atlas is down. CloudTrail records each call.</li>
-<li>metald always starts. While the data is locked, it starts no VM and reports <code>disk_locked</code> in each sync.</li>
+<li>metald always starts. While the data is locked, it starts no VM, and the sync tells Atlas that the host needs recovery.</li>
 <li>Atlas sends the key only through the metald API, and only after an operator confirms that the server is ours.</li>
-<li>A VM on an encrypted host never migrates to an unencrypted host, or to a host whose encryption state is unknown.</li>
-<li>A host with a TPM at setup is encrypted. A host without one stays unencrypted.</li>
-<li>Each data dataset on an encrypted host is encrypted. Atlas reports a fault when one is not.</li>
+<li>Best effort: a host with a TPM at setup is encrypted. A host without one stays unencrypted.</li>
 </ul>
 
 <h2 id="hosts">Which hosts</h2>
@@ -118,14 +116,8 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <tr><td>Has no TPM</td><td>The data datasets stay unencrypted, as today. No KMS copy is made.</td></tr>
 </table>
 <p>The decision is made once, when the pool is created. A host that gets a TPM later stays unencrypted until it is rebuilt. A host that was encrypted and then loses its TPM stays encrypted, and recovery with KMS unlocks it.</p>
-<p>metald reports three facts in each sync. Atlas shows them as read-only checks on the Metal Server:</p>
-<table>
-<tr><th>Field</th><th>Meaning</th></tr>
-<tr><td><code>has_tpm</code></td><td>metald found a TPM 2.0 device (<code>/dev/tpmrm0</code>).</td></tr>
-<tr><td><code>is_disk_encrypted</code></td><td>The data datasets are encrypted.</td></tr>
-<tr><td><code>disk_locked</code></td><td>The data datasets are encrypted and the key is not loaded.</td></tr>
-</table>
-<p>metald already sends host facts in the sync, in its compatibility report. These fields are new optional fields, so an old Atlas ignores them.</p>
+<p>metald reports one fact in each sync, <code>has_tpm</code>: metald found a TPM 2.0 device (<code>/dev/tpmrm0</code>). Atlas shows it as a read-only check on the Metal Server. It is a new optional field, so an old Atlas ignores it.</p>
+<p><code>has_tpm</code> tells you that the server has a TPM, not that its data is encrypted. An old host with a TPM stays unencrypted until it is rebuilt.</p>
 
 <h2 id="layout">What is encrypted</h2>
 <p>Only the datasets that hold customer data are encrypted. <code>metal/state</code> stays unencrypted, so metald can always start and talk to Atlas.</p>
@@ -171,25 +163,25 @@ org.frappe.metal:kms-key-arn      the KMS key that made the KMS copy</code></pre
 
 <h2 id="boot">Normal boot</h2>
 <p>metald starts from the unencrypted <code>metal/state</code>, as it does today. Before it starts any VM, it unseals the TPM copy, loads the key into the 5 encrypted datasets and mounts them.</p>
-<script type="text/mermaid" data-label="metald starts, unseals the TPM copy and loads the key. If it works, metald mounts the datasets and starts VMs. If it fails, metald stays in locked mode and reports disk_locked to Atlas in the next sync.">
+<script type="text/mermaid" data-label="metald starts, unseals the TPM copy and loads the key. If it works, metald mounts the datasets and starts VMs. If it fails, metald stays in locked mode and the next sync tells Atlas that the host needs recovery.">
 flowchart TB
   S[metald starts] --> U[Unseal TPM copy]
   U -- "works" --> L[zfs load-key, mount]
   L --> V[Start VM reconcilers]
   U -. "fails" .-> D[Locked mode<br/>no VMs start]
-  D -- "sync every 30 s" --> A[Atlas shows disk_locked]
+  D -- "sync every 30 s" --> A[Atlas: host needs recovery]
 </script>
-<p>In locked mode, metald answers sync and health requests, but it starts no VM and touches no VM data. So Atlas learns about a TPM failure within 30 seconds, through the sync it already runs.</p>
+<p>In locked mode, metald answers health requests, but it starts no VM and touches no VM data. The sync returns an error that says the data is locked. So Atlas learns about a TPM failure within 30 seconds, through the sync it already runs.</p>
 
 <h2 id="recovery">Recovery with KMS</h2>
 <p>The TPM copy works only on the server that sealed it. Recovery is needed when the TPM chip fails, when the disks move to a new server, or when someone clears the TPM.</p>
-<script type="text/mermaid" data-label="Recovery: Atlas sees disk_locked in sync. An operator confirms the server and clicks Recover. Atlas reads the KMS copy from metald, calls KMS Decrypt and sends the envelope to metald. metald checks it, loads the key, rotates it and starts VMs.">
+<script type="text/mermaid" data-label="Recovery: the sync fails with data locked. An operator confirms the server and clicks Recover. Atlas reads the KMS copy from metald, calls KMS Decrypt and sends the envelope to metald. metald checks it, loads the key, rotates it and starts VMs.">
 sequenceDiagram
   participant M as metald
   participant A as Atlas
   participant O as Operator
   participant K as AWS KMS
-  M-->>A: sync: disk_locked
+  M-->>A: sync error: data locked
   O->>A: confirm server, Recover
   A->>M: read pool GUID and KMS copies
   A->>K: Decrypt
@@ -199,7 +191,7 @@ sequenceDiagram
   A->>A: record who recovered the host
 </script>
 <ol>
-<li><b>See it.</b> The sync shows <code>disk_locked</code> on the Metal Server in Atlas.</li>
+<li><b>See it.</b> The sync of the Metal Server fails with "data locked".</li>
 <li><b>Confirm.</b> An operator checks that the server is ours, for example with the provider server ID, and clicks Recover.</li>
 <li><b>Decrypt.</b> Atlas reads the pool GUID and the KMS copy from metald. It calls KMS Decrypt with the stored key ARN and <code>RSAES_OAEP_SHA_256</code>.</li>
 <li><b>Unlock.</b> Atlas sends the envelope to metald through the API, which uses mutual TLS. metald checks the version, its own pool GUID and exactly 32 key bytes. Then it loads the key, seals it to its own TPM, rotates it and starts the VMs.</li>
@@ -225,7 +217,7 @@ sequenceDiagram
 <tr><th>Event</th><th>Result</th><th>Action</th></tr>
 <tr><td>Normal reboot</td><td>The TPM unlocks the data. VMs start.</td><td>None</td></tr>
 <tr><td>Kernel or firmware update</td><td>The TPM unlocks the data. The copy is not bound to the boot state.</td><td>None</td></tr>
-<tr><td>TPM chip fails</td><td>metald runs in locked mode. Atlas shows <code>disk_locked</code> within 30 s.</td><td>Recover in Atlas</td></tr>
+<tr><td>TPM chip fails</td><td>metald runs in locked mode. The sync fails with "data locked" within 30 s.</td><td>Recover in Atlas</td></tr>
 <tr><td>Server dies, disks move to a new server</td><td>The new TPM cannot unseal. metald runs in locked mode.</td><td>Confirm the server, then recover in Atlas</td></tr>
 <tr><td>Atlas is down during a TPM failure</td><td>metald stays in locked mode.</td><td>Manual recovery with the operator IAM role</td></tr>
 <tr><td>Host stops during rotation</td><td>The next unlock tries both keys and finishes the rotation.</td><td>None</td></tr>
@@ -237,16 +229,15 @@ sequenceDiagram
 <p>Metal makes each VM disk as a ZFS clone of a base image. A clone is fast and small, because it shares blocks with its image. A clone always uses the key of its image. So a VM cannot have its own key and still be a clone. For this reason, the flag is on the host and there is one key for each host.</p>
 <h3>Migration</h3>
 <p>Metal migrates a VM with a normal <code>zfs send</code>, not a raw send. ZFS decrypts the data on the source, and the destination encrypts it with its own key. So each host keeps its own key, and the migration code does not change.</p>
-<p>A VM that moves to an unencrypted host is stored there unencrypted. So Atlas blocks that move. A host with an unknown encryption state counts as unencrypted.</p>
+<p>Encryption is best effort, so Atlas does not limit migration. A VM that moves to a host without a TPM is stored there unencrypted.</p>
 
 <h2 id="changes">What changes</h2>
 <table>
 <tr><th>Part</th><th>Change</th></tr>
 <tr><td><code>install-metal-storage.sh</code></td><td>When the host has a TPM: create the 5 datasets encrypted, seal the key, save both copies, encrypt swap. Create <code>metal/machines</code> on every new host.</td></tr>
 <tr><td>metald</td><td>Unlock from the TPM at start. Locked mode until the data is unlocked. API to read the KMS copies and to unlock. <code>metald disk unlock</code> for the manual path. Safe rotation.</td></tr>
-<tr><td>metald sync</td><td>New optional fields <code>has_tpm</code>, <code>is_disk_encrypted</code> and <code>disk_locked</code>. Old Atlas versions ignore them.</td></tr>
-<tr><td>Atlas Metal Server</td><td>Read-only checks <code>has_tpm</code>, <code>is_disk_encrypted</code> and <code>disk_locked</code>, filled from the sync. A fault for an unencrypted data dataset on an encrypted host. Recover action.</td></tr>
-<tr><td>Atlas migration and placement</td><td>A VM on an encrypted host moves only to an encrypted host.</td></tr>
+<tr><td>metald sync</td><td>New optional field <code>has_tpm</code>. A "data locked" error while the data is locked.</td></tr>
+<tr><td>Atlas Metal Server</td><td>Read-only check <code>has_tpm</code>, filled from the sync. Recover action.</td></tr>
 <tr><td>Atlas Settings</td><td>KMS key ARN, public key and IAM credentials with <code>kms:Decrypt</code> on that key only.</td></tr>
 </table>
 <p>Guest memory is ordinary host memory, so the host can write it to swap. On an encrypted host, swap is encrypted with a new random key at each boot (a <code>/etc/crypttab</code> swap entry). The key is never stored, so swap contents cannot be read after a power-off.</p>
@@ -256,8 +247,8 @@ sequenceDiagram
 <div class="timeline">
 <div class="step next">
 <h3>1. Encryption on new hosts <span class="tag">next</span></h3>
-<p>TPM detection in setup, the TPM unlock and locked mode in metald, the three sync fields and their Metal Server checks, encrypted swap, manual recovery with <code>metald disk unlock</code>, and the migration rule.</p>
-<p><b>Done when:</b> a host without a TPM sets up unencrypted, as today. A dev host with a TPM sets up encrypted and unlocks by TPM at reboot. After the TPM is cleared, metald runs in locked mode and Atlas shows <code>disk_locked</code>. Manual recovery brings the host back. The same works after the disks move to a second machine. A migration to an unencrypted host is refused. A disk benchmark runs before and after.</p>
+<p>TPM detection in setup, the TPM unlock and locked mode in metald, <code>has_tpm</code> in the sync and on the Metal Server, encrypted swap, and manual recovery with <code>metald disk unlock</code>.</p>
+<p><b>Done when:</b> a host without a TPM sets up unencrypted, as today. A dev host with a TPM sets up encrypted and unlocks by TPM at reboot. After the TPM is cleared, metald runs in locked mode and the sync fails with "data locked". Manual recovery brings the host back. The same works after the disks move to a second machine. A disk benchmark runs before and after.</p>
 <p><b>Rollback:</b> the change affects new hosts only. To undo an encrypted host, drain it and rebuild it with encryption turned off in setup.</p>
 </div>
 <div class="step">
@@ -265,11 +256,7 @@ sequenceDiagram
 <p>The Recover button, operator confirmation of the server, KMS Decrypt in Atlas, the unlock call to metald and an audit record.</p>
 </div>
 <div class="step">
-<h3>3. Placement</h3>
-<p>An optional VM requirement, <code>requires_encrypted_disk</code>, places a VM only on encrypted hosts.</p>
-</div>
-<div class="step">
-<h3>4. Old hosts</h3>
+<h3>3. Old hosts</h3>
 <p>ZFS cannot encrypt a dataset that already exists. So each old host with a TPM is rebuilt, one at a time. Old hosts without a TPM stay as they are.</p>
 <ol>
 <li>Put the host in maintenance. Move its VMs off with live migration.</li>
@@ -285,7 +272,7 @@ sequenceDiagram
 <ul>
 <li><b>Sleep snapshots and Machine images</b> in the object store. metald reads them through ZFS, so they upload decrypted. A later plan can encrypt them before upload.</li>
 <li><b>The host identity.</b> The TLS key of the host is on the unencrypted <code>metal/state</code>, as it is today. Someone with the disks can act as the host towards Atlas. So the Recover action always needs an operator to confirm the server.</li>
-<li><b>Hosts without a TPM.</b> They stay unencrypted.</li>
+<li><b>Hosts without a TPM.</b> They stay unencrypted, and so does a VM that moves to one.</li>
 <li><b>The root disk.</b> It holds the operating system and logs. With encrypted swap, it holds no readable VM data.</li>
 <li><b>Someone who boots the same server</b> with a different operating system. That needs the TPM copy bound to Secure Boot state (PCR 7).</li>
 <li><b>Old disk copies.</b> ZFS writes copy-on-write, so rotation does not remove old wrapped keys from free blocks. Rotation stops future use of the old key. It does not lock out someone who already has a copy of the disks and the old key.</li>
