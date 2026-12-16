@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Metal ZFS Disk Encryption Plan</title>
-<meta name="description" content="Plan to encrypt Metal VM disks, images and guest memory with ZFS native encryption. A TPM unlocks them at each boot. AWS KMS unlocks them once when the TPM fails or the disks move to a different server.">
+<meta name="description" content="Plan to encrypt Metal VM data with ZFS native encryption on hosts with a TPM, with automatic recovery through Atlas and AWS KMS.">
 <style>
 :root {
   color-scheme: light dark;
@@ -68,198 +68,109 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <body>
 <main>
 <h1>Metal ZFS disk encryption</h1>
-<p class="lead">Each Metal host can keep its VM disks, images and saved guest memory in encrypted ZFS datasets. The TPM chip on the server unlocks them at each boot, with no person present. AWS KMS is the backup. It unlocks them one time when the TPM fails or the disks move to a different server.</p>
+<p class="lead">A Metal host with a TPM keeps its VM data in encrypted ZFS datasets. The TPM unlocks them at each boot. When the TPM cannot, Atlas unlocks them automatically with AWS KMS.</p>
 <p><span class="status">Plan</span> <span class="status">December 2026</span></p>
 
 <div class="glance">
-<div><b>Encrypts</b><span>VM disks, images and guest memory, with AES-256-GCM</span></div>
-<div><b>Daily unlock</b><span>The TPM of the server, when metald starts</span></div>
-<div><b>Backup unlock</b><span>AWS KMS, through Atlas and the metald API</span></div>
-<div><b>Scope</b><span>Best effort: every host with a TPM</span></div>
+<div><b>Encrypts</b><span>VM disks, images and guest memory</span></div>
+<div><b>Daily unlock</b><span>The TPM, when metald starts</span></div>
+<div><b>Backup unlock</b><span>AWS KMS, automatic through Atlas</span></div>
+<div><b>Scope</b><span>Best effort: hosts with a TPM</span></div>
 </div>
 
 <nav><ol>
-<li><a href="#why">Why</a></li>
-<li><a href="#rules">Rules that must stay true</a></li>
 <li><a href="#hosts">Which hosts</a></li>
 <li><a href="#layout">What is encrypted</a></li>
 <li><a href="#key">The key and its two copies</a></li>
-<li><a href="#boot">Normal boot</a></li>
-<li><a href="#recovery">Recovery with KMS</a></li>
-<li><a href="#rotation">Key rotation</a></li>
-<li><a href="#failures">What happens when</a></li>
-<li><a href="#vms">VMs and migration</a></li>
+<li><a href="#boot">Boot</a></li>
+<li><a href="#recovery">Automatic recovery</a></li>
 <li><a href="#changes">What changes</a></li>
 <li><a href="#phases">Phases</a></li>
-<li><a href="#limits">Not covered</a></li>
+<li><a href="#risks">Accepted risks</a></li>
 </ol></nav>
 
-<h2 id="why">Why</h2>
-<p>A Metal host keeps all VM data in one ZFS pool, named <code>metal</code>. The pool holds the base images, the VM disks and <code>/var/lib/metal</code>. That folder holds the metald configuration and the saved guest memory of VMs that sleep or migrate.</p>
-<p>Today nothing in the pool is encrypted. When a disk leaves the server, for repair, for disposal or by theft, the next owner can read customer data from it. Guest memory files can contain database passwords and session keys.</p>
-<p>ZFS <b>native encryption</b> encrypts each block before ZFS writes it to disk. The hard part is the key. The server must unlock the data at boot with no person present, and the key must survive the loss of the server.</p>
-
-<h2 id="rules">Rules that must stay true</h2>
-<ul class="rules">
-<li>Customer data on a disk that leaves its server cannot be read without the TPM of that server or a KMS Decrypt call.</li>
-<li>The host never holds AWS credentials. Atlas calls KMS Decrypt. An authorized operator can do it by hand when Atlas is down. CloudTrail records each call.</li>
-<li>metald always starts. While the data is locked, it starts no VM, and the sync tells Atlas that the host needs recovery.</li>
-<li>Atlas sends the key only through the metald API, and only after an operator confirms that the server is ours.</li>
-<li>Best effort: a host with a TPM at setup is encrypted. A host without one stays unencrypted.</li>
-</ul>
-
 <h2 id="hosts">Which hosts</h2>
-<p>The setup script decides from the hardware. There is no manual flag.</p>
+<p>Setup decides from the hardware, once, when it creates the datasets.</p>
 <table>
 <tr><th>Host at setup</th><th>Result</th></tr>
-<tr><td>Has a TPM 2.0 chip</td><td>The data datasets are encrypted. The TPM unlocks them at each boot.</td></tr>
-<tr><td>Has no TPM</td><td>The data datasets stay unencrypted, as today. No KMS copy is made.</td></tr>
+<tr><td>Has a TPM 2.0 chip</td><td>Data datasets are encrypted.</td></tr>
+<tr><td>Has no TPM</td><td>Data datasets stay unencrypted, as today.</td></tr>
 </table>
-<p>The decision is made once, when the pool is created. A host that gets a TPM later stays unencrypted until it is rebuilt. A host that was encrypted and then loses its TPM stays encrypted, and recovery with KMS unlocks it.</p>
-<p>metald reports one fact in each sync, <code>has_tpm</code>: metald found a TPM 2.0 device (<code>/dev/tpmrm0</code>). Atlas shows it as a read-only check on the Metal Server. It is a new optional field, so an old Atlas ignores it.</p>
-<p><code>has_tpm</code> tells you that the server has a TPM, not that its data is encrypted. An old host with a TPM stays unencrypted until it is rebuilt.</p>
+<p>metald reports <code>has_tpm</code> in each sync. Atlas shows it as a read-only check on the Metal Server. It is the only new field.</p>
 
 <h2 id="layout">What is encrypted</h2>
-<p>Only the datasets that hold customer data are encrypted. <code>metal/state</code> stays unencrypted, so metald can always start and talk to Atlas.</p>
 <table>
 <tr><th>Dataset</th><th>Encrypted</th><th>What it holds</th></tr>
-<tr><td><code>metal/images</code></td><td>Yes</td><td>Base images. VM disks are clones of them, and a clone always uses the key of its image.</td></tr>
-<tr><td><code>metal/vms</code></td><td>Yes</td><td>VM disks. A VM that arrives by migration takes the key of this dataset.</td></tr>
+<tr><td><code>metal/images</code></td><td>Yes</td><td>Base images. A VM disk is a clone of an image and uses the image's key.</td></tr>
+<tr><td><code>metal/vms</code></td><td>Yes</td><td>VM disks.</td></tr>
 <tr><td><code>metal/staging</code></td><td>Yes</td><td>Copies of VM disks for uploads and restores.</td></tr>
 <tr><td><code>metal/warm</code></td><td>Yes</td><td>Disks for fast boots.</td></tr>
-<tr><td><code>metal/machines</code></td><td>Yes</td><td>New. Mounted at <code>/var/lib/metal/machines</code>. VM records and saved guest memory.</td></tr>
-<tr><td><code>metal/state</code></td><td>No</td><td><code>/var/lib/metal</code>: metald configuration, TLS files, WireGuard peers, kernels.</td></tr>
+<tr><td><code>metal/machines</code></td><td>Yes</td><td>New. <code>/var/lib/metal/machines</code>: VM records and saved guest memory.</td></tr>
+<tr><td><code>metal/state</code></td><td>No</td><td><code>/var/lib/metal</code>: metald configuration, TLS files, WireGuard peers. metald always starts from it.</td></tr>
 </table>
-<p>The pool root is not encrypted. Each of the 5 encrypted datasets is its own <b>encryption root</b>, and all 5 use the same key. An encryption root is the dataset that owns a key. The other datasets under it use that key.</p>
-<p class="note">Why the images too? A VM disk is a clone of an image. If the image is not encrypted, the VM disk is not encrypted either, even inside an encrypted <code>metal/vms</code>.</p>
+<p>Each encrypted dataset is its own encryption root, and all 5 use the same key. Swap on an encrypted host is encrypted with a new random key at each boot.</p>
 
 <h2 id="key">The key and its two copies</h2>
-<p>At setup, the host makes a <b>wrapping key</b>: 32 random bytes. ZFS uses it to protect its own internal data keys. The wrapping key is never written to a file. It goes into ZFS through a pipe (<code>keyformat=raw</code>, <code>keylocation=prompt</code>).</p>
-<p>The host then stores two locked copies of the wrapping key:</p>
-
-<div class="diagram" role="img" aria-label="One wrapping key in host memory has two locked copies, a TPM copy and a KMS copy, both stored as pool properties that move with the disks. The key unlocks the five encrypted datasets." style="--diagram-width: 729px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 729 231" width="729" height="231" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_K_T_0"><path d="M184.83,99.5C195.08,99.5 195.08,30.5 205.33,30.5L374.66,30.5"/><path class="pele-marker" d="M381.66,30.5L373.66,33.86L373.66,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_K_R_0"><path d="M184.83,115.5L374.26,115.5"/><path class="pele-marker" d="M381.26,115.5L373.26,118.86L373.26,112.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_T_P_0"><path d="M480.67,30.5C514.91,30.5 514.91,65 549.14,65L555.14,65"/><path class="pele-marker" d="M562.14,65L554.14,68.36L554.14,61.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_R_P_0"><path d="M481.06,115.5C515.1,115.5 515.1,81 549.14,81L555.14,81"/><path class="pele-marker" d="M562.14,81L554.14,84.36L554.14,77.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_K_Z_0"><path d="M184.83,131.5C195.08,131.5 195.08,200.5 205.33,200.5L341.18,200.5"/><path class="pele-marker" d="M348.18,200.5L340.18,203.86L340.18,197.14Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="L_K_T_0"><rect x="207.33" y="21.5" width="111.36" height="18" rx="3" fill="var(--_bg)"/><text x="263" y="34.7" text-anchor="middle">systemd-creds seal</text></g><g class="pele-edge-label" data-id="L_K_R_0"><rect x="218.32" y="106.5" width="89.36" height="18" rx="3" fill="var(--_bg)"/><text x="263" y="119.7" text-anchor="middle">RSA public key</text></g><g class="pele-edge-label" data-id="L_K_Z_0"><rect x="226.99" y="191.5" width="72.02" height="18" rx="3" fill="var(--_bg)"/><text x="263" y="204.7" text-anchor="middle">zfs load-key</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect key" data-id="K" transform="translate(96.41,115.5)"><rect x="-88.41" y="-30" width="176.83" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r);stroke-width:1px;"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Wrapping key</tspan><tspan x="0" y="13.9">32 bytes, memory only</tspan></text></g><g class="pele-node pele-shape-rect" data-id="T" transform="translate(431.16,30.5)"><rect x="-49.51" y="-22.5" width="99.01" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">TPM copy</text></g><g class="pele-node pele-shape-rect" data-id="R" transform="translate(431.16,115.5)"><rect x="-49.9" y="-22.5" width="99.8" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">KMS copy</text></g><g class="pele-node pele-shape-cyl" data-id="P" transform="translate(641.22,73)"><path d="M-79.07,-30A79.08,11.3 0 0 1 79.08,-30V30A79.08,11.3 0 0 1 -79.07,30Z" fill="var(--_s)" stroke="var(--_b)"/><path d="M-79.07,-30A79.08,11.3 0 0 0 79.08,-30" fill="none" stroke="var(--_b)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="1.55">Pool properties</tspan><tspan x="0" y="19.55">move with the disks</tspan></text></g><g class="pele-node pele-shape-rect" data-id="Z" transform="translate(431.16,200.5)"><rect x="-82.98" y="-22.5" width="165.96" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">5 encrypted datasets</text></g></g></svg></div>
-
+<p>At setup, the host makes a 32-byte key. It goes into ZFS through a pipe and is never written to a file. The host stores two locked copies as ZFS properties on the pool root, so they move with the disks:</p>
+<div class="diagram" role="img" aria-label="The key has two locked copies, a TPM copy and a KMS copy, both stored as pool properties. The key unlocks the five encrypted datasets." style="--diagram-width: 680px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 680 231" width="680" height="231" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_K_T_0"><path d="M184.83,99.5C195.08,99.5 195.08,30.5 205.33,30.5L353.99,30.5"/><path class="pele-marker" d="M360.99,30.5L352.99,33.86L352.99,27.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_K_R_0"><path d="M184.83,115.5L353.6,115.5"/><path class="pele-marker" d="M360.6,115.5L352.6,118.86L352.6,112.14Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_T_P_0"><path d="M460.01,30.5C494.24,30.5 494.24,65 528.48,65L534.48,65"/><path class="pele-marker" d="M541.48,65L533.48,68.36L533.48,61.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_R_P_0"><path d="M460.4,115.5C494.44,115.5 494.44,81 528.48,81L534.48,81"/><path class="pele-marker" d="M541.48,81L533.48,84.36L533.48,77.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_K_Z_0"><path d="M184.83,131.5C195.08,131.5 195.08,200.5 205.33,200.5L320.52,200.5"/><path class="pele-marker" d="M327.52,200.5L319.52,203.86L319.52,197.14Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="L_K_T_0"><rect x="237.67" y="21.5" width="30.01" height="18" rx="3" fill="var(--_bg)"/><text x="252.67" y="34.7" text-anchor="middle">seal</text></g><g class="pele-edge-label" data-id="L_K_R_0"><rect x="207.33" y="106.5" width="90.69" height="18" rx="3" fill="var(--_bg)"/><text x="252.67" y="119.7" text-anchor="middle">KMS public key</text></g><g class="pele-edge-label" data-id="L_K_Z_0"><rect x="216.66" y="191.5" width="72.02" height="18" rx="3" fill="var(--_bg)"/><text x="252.67" y="204.7" text-anchor="middle">zfs load-key</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect key" data-id="K" transform="translate(96.41,115.5)"><rect x="-88.41" y="-30" width="176.83" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r);stroke-width:1px;"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Key</tspan><tspan x="0" y="13.9">32 bytes, memory only</tspan></text></g><g class="pele-node pele-shape-rect" data-id="T" transform="translate(410.5,30.5)"><rect x="-49.51" y="-22.5" width="99.01" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">TPM copy</text></g><g class="pele-node pele-shape-rect" data-id="R" transform="translate(410.5,115.5)"><rect x="-49.9" y="-22.5" width="99.8" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">KMS copy</text></g><g class="pele-node pele-shape-cyl" data-id="P" transform="translate(606.56,73)"><path d="M-65.07,-22.5A65.08,9.3 0 0 1 65.08,-22.5V22.5A65.08,9.3 0 0 1 -65.07,22.5Z" fill="var(--_s)" stroke="var(--_b)"/><path d="M-65.07,-22.5A65.08,9.3 0 0 0 65.08,-22.5" fill="none" stroke="var(--_b)"/><text class="pele-label" x="0" y="9.55" text-anchor="middle">Pool properties</text></g><g class="pele-node pele-shape-rect" data-id="Z" transform="translate(410.5,200.5)"><rect x="-82.98" y="-22.5" width="165.96" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">5 encrypted datasets</text></g></g></svg></div>
 <table>
-<tr><th>Copy</th><th>How it is locked</th><th>Who can unlock it</th></tr>
-<tr><td><b>TPM copy</b></td><td><code>systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=</code> seals it to the TPM chip of this server.</td><td>This server only, at each boot</td></tr>
-<tr><td><b>KMS copy</b></td><td>The host encrypts an envelope <code>{version, pool_guid, host, key}</code> with the public half of an asymmetric KMS key (RSA 4096). It uses openssl and makes no AWS call.</td><td>Atlas, with <code>kms:Decrypt</code> on that one KMS key</td></tr>
+<tr><th>Copy</th><th>Locked with</th><th>Opened by</th></tr>
+<tr><td>TPM copy</td><td><code>systemd-creds encrypt --with-key=tpm2</code></td><td>The TPM of this server</td></tr>
+<tr><td>KMS copy</td><td>The public half of an asymmetric KMS key (RSA 4096). The host makes no AWS call.</td><td>Atlas, with <code>kms:Decrypt</code></td></tr>
 </table>
 
-<p>Both copies are ZFS <b>user properties</b> on the pool root. A user property is a named text value that ZFS keeps with a dataset. Because they are part of the pool, they move with the disks.</p>
-<pre><code>org.frappe.metal:tpm-credential   sealed TPM copy
-org.frappe.metal:kms-ciphertext   KMS copy
-org.frappe.metal:kms-key-arn      the KMS key that made the KMS copy</code></pre>
-<p class="note">The TPM copy is not bound to the boot state (no PCRs), because the threat is a disk that leaves the server. This keeps kernel and firmware updates from locking the data.</p>
+<h2 id="boot">Boot</h2>
+<p>metald checks for the TPM once, at start.</p>
+<div class="diagram" role="img" aria-label="metald starts. If the key is already loaded it continues. Otherwise it unseals the TPM copy and loads the key. If that fails, metald stays locked and tells Atlas in the sync." style="--diagram-width: 325px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 325 488" width="325" height="488" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_S_C_0"><path d="M133.8,53L133.8,94"/><path class="pele-marker" d="M133.8,101L130.44,93L137.16,93Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_C_V_0"><path d="M116.79,209.14C116.79,249.45 48.73,249.45 48.73,289.77L48.73,412.77"/><path class="pele-marker" d="M48.73,419.77L45.37,411.77L52.09,411.77Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_C_U_0"><path d="M150.81,209.14C150.81,224.7 208.04,224.7 208.04,240.27L208.04,282.77"/><path class="pele-marker" d="M208.04,289.77L204.68,281.77L211.4,281.77Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_U_V_0"><path d="M154.9,349.77C154.9,360.02 78.4,360.02 78.4,370.27L78.4,412.77"/><path class="pele-marker" d="M78.4,419.77L75.04,411.77L81.76,411.77Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_U_L_0"><path d="M235.21,349.77L235.21,412.77" stroke-dasharray="3 4"/><path class="pele-marker" d="M235.21,419.77L231.85,411.77L238.57,411.77Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="L_C_V_0"><rect x="35.39" y="310.77" width="26.67" height="18" rx="3" fill="var(--_bg)"/><text x="48.73" y="323.96" text-anchor="middle">yes</text></g><g class="pele-edge-label" data-id="L_C_U_0"><rect x="197.37" y="242.27" width="21.34" height="18" rx="3" fill="var(--_bg)"/><text x="208.04" y="255.46" text-anchor="middle">no</text></g><g class="pele-edge-label" data-id="L_U_V_0"><rect x="58.73" y="372.27" width="39.33" height="18" rx="3" fill="var(--_bg)"/><text x="78.4" y="385.47" text-anchor="middle">works</text></g><g class="pele-edge-label" data-id="L_U_L_0"><rect x="220.54" y="372.27" width="29.34" height="18" rx="3" fill="var(--_bg)"/><text x="235.21" y="385.47" text-anchor="middle">fails</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="S" transform="translate(133.8,30.5)"><rect x="-58.07" y="-22.5" width="116.14" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">metald starts</text></g><g class="pele-node pele-shape-diam" data-id="C" transform="translate(133.8,160.38)"><polygon points="0,-59.38 95.01,0 0,59.38 -95.01,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Key already loaded?</text></g><g class="pele-node pele-shape-rect" data-id="V" transform="translate(56.73,442.27)"><rect x="-48.73" y="-22.5" width="97.46" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Start VMs</text></g><g class="pele-node pele-shape-rect" data-id="U" transform="translate(208.04,319.77)"><rect x="-105.14" y="-30" width="210.29" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Unseal TPM copy, load key,</tspan><tspan x="0" y="13.9">mount</tspan></text></g><g class="pele-node pele-shape-rect" data-id="L" transform="translate(235.21,449.77)"><rect x="-81.41" y="-30" width="162.83" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Locked: no VM work</tspan><tspan x="0" y="13.9">sync reports locked</tspan></text></g></g></svg></div>
+<ul>
+<li>After a metald restart without a reboot, the key is still loaded, so metald skips the unlock.</li>
+<li>While locked, metald answers health checks, sync and the unlock call. It starts no operation on VM data: no VM start, migration, image import or upload.</li>
+</ul>
 
-<h2 id="boot">Normal boot</h2>
-<p>metald starts from the unencrypted <code>metal/state</code>, as it does today. Before it starts any VM, it unseals the TPM copy, loads the key into the 5 encrypted datasets and mounts them.</p>
-<div class="diagram" role="img" aria-label="metald starts, unseals the TPM copy and loads the key. If it works, metald mounts the datasets and starts VMs. If it fails, metald stays in locked mode and the next sync tells Atlas that the host needs recovery." style="--diagram-width: 419px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 419 399" width="419" height="399" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_S_U_0"><path d="M199.76,53L199.76,94"/><path class="pele-marker" d="M199.76,101L196.4,93L203.12,93Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_U_L_0"><path d="M178.52,146C178.52,156.25 89.01,156.25 89.01,166.5L89.01,216.5"/><path class="pele-marker" d="M89.01,223.5L85.65,215.5L92.37,215.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_L_V_0"><path d="M89.01,268.5L89.01,339"/><path class="pele-marker" d="M89.01,346L85.65,338L92.37,338Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_U_D_0"><path d="M221,146C221,156.25 310.51,156.25 310.51,166.5L310.51,209" stroke-dasharray="3 4"/><path class="pele-marker" d="M310.51,216L307.15,208L313.87,208Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_D_A_0"><path d="M310.51,276L310.51,339"/><path class="pele-marker" d="M310.51,346L307.15,338L313.87,338Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="L_U_L_0"><rect x="69.35" y="168.5" width="39.33" height="18" rx="3" fill="var(--_bg)"/><text x="89.01" y="181.7" text-anchor="middle">works</text></g><g class="pele-edge-label" data-id="L_U_D_0"><rect x="295.84" y="168.5" width="29.34" height="18" rx="3" fill="var(--_bg)"/><text x="310.51" y="181.7" text-anchor="middle">fails</text></g><g class="pele-edge-label" data-id="L_D_A_0"><rect x="264.83" y="298.5" width="91.36" height="18" rx="3" fill="var(--_bg)"/><text x="310.51" y="311.7" text-anchor="middle">sync every 30 s</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="S" transform="translate(199.76,30.5)"><rect x="-58.07" y="-22.5" width="116.14" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">metald starts</text></g><g class="pele-node pele-shape-rect" data-id="U" transform="translate(199.76,123.5)"><rect x="-73.24" y="-22.5" width="146.47" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Unseal TPM copy</text></g><g class="pele-node pele-shape-rect" data-id="L" transform="translate(89.01,246)"><rect x="-78.69" y="-22.5" width="157.38" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">zfs load-key, mount</text></g><g class="pele-node pele-shape-rect" data-id="V" transform="translate(89.01,368.5)"><rect x="-81.01" y="-22.5" width="162.03" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Start VM reconcilers</text></g><g class="pele-node pele-shape-rect" data-id="D" transform="translate(310.51,246)"><rect x="-60.02" y="-30" width="120.04" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Locked mode</tspan><tspan x="0" y="13.9">no VMs start</tspan></text></g><g class="pele-node pele-shape-rect" data-id="A" transform="translate(310.51,368.5)"><rect x="-100.48" y="-22.5" width="200.96" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Atlas: host needs recovery</text></g></g></svg></div>
-<p>In locked mode, metald answers health requests, but it starts no VM and touches no VM data. The sync returns an error that says the data is locked. So Atlas learns about a TPM failure within 30 seconds, through the sync it already runs.</p>
-
-<h2 id="recovery">Recovery with KMS</h2>
-<p>The TPM copy works only on the server that sealed it. Recovery is needed when the TPM chip fails, when the disks move to a new server, or when someone clears the TPM.</p>
-<div class="diagram" role="img" aria-label="Recovery: the sync fails with data locked. An operator confirms the server and clicks Recover. Atlas reads the KMS copy from metald, calls KMS Decrypt and sends the envelope to metald. metald checks it, loads the key, rotates it and starts VMs." style="--diagram-width: 699px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-sequence" viewBox="0 0 699 400" width="699" height="400" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="sequence"><g transform="translate(45.01,8)"><g class="pele-lifelines" fill="none" stroke="var(--_b)"><path class="pele-lifeline" data-id="M" d="M0,41V343"/><path class="pele-lifeline" data-id="A" d="M239.41,41V343"/><path class="pele-lifeline" data-id="O" d="M463.48,41V343"/><path class="pele-lifeline" data-id="K" d="M596.16,41V343"/></g><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-message" data-id="i0"><path d="M0,81H232.41" stroke-dasharray="4 4"/><path class="pele-marker" d="M239.41,81L231.41,84.36L231.41,77.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i1"><path d="M463.48,115H246.41"/><path class="pele-marker" d="M239.41,115L247.41,111.64L247.41,118.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i2"><path d="M239.41,149H7"/><path class="pele-marker" d="M0,149L8,145.64L8,152.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i3"><path d="M239.41,183H589.16"/><path class="pele-marker" d="M596.16,183L588.16,186.36L588.16,179.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i4"><path d="M596.16,217H246.41" stroke-dasharray="4 4"/><path class="pele-marker" d="M239.41,217L247.41,213.64L247.41,220.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i5"><path d="M239.41,251H7"/><path class="pele-marker" d="M0,251L8,247.64L8,254.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i6"><path d="M0,265H22A6,6 0 0 1 28,271V281A6,6 0 0 1 22,287H7"/><path class="pele-marker" d="M0,287L8,283.64L8,290.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i7"><path d="M239.41,301H261.41A6,6 0 0 1 267.41,307V317A6,6 0 0 1 261.41,323H246.41"/><path class="pele-marker" d="M239.41,323L247.41,319.64L247.41,326.36Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="i0"><text x="119.7" y="72.2" text-anchor="middle">sync error: data locked</text></g><g class="pele-edge-label" data-id="i1"><text x="351.44" y="106.2" text-anchor="middle">confirm server, Recover</text></g><g class="pele-edge-label" data-id="i2"><text x="119.7" y="140.2" text-anchor="middle">read pool GUID and KMS copies</text></g><g class="pele-edge-label" data-id="i3"><text x="417.79" y="174.2" text-anchor="middle">Decrypt</text></g><g class="pele-edge-label" data-id="i4"><text x="417.79" y="208.2" text-anchor="middle">envelope</text></g><g class="pele-edge-label" data-id="i5"><text x="119.7" y="242.2" text-anchor="middle">unlock with envelope</text></g><g class="pele-edge-label" data-id="i6"><text x="124.7" y="280.2" text-anchor="middle">check, load key, rotate, start VMs</text></g><g class="pele-edge-label" data-id="i7"><text x="356.44" y="316.2" text-anchor="middle">record who recovered the host</text></g></g><g class="pele-nodes"><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="M"><rect x="-37.01" y="343" width="74.01" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="368.4" text-anchor="middle">metald</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="A"><rect x="207.41" y="343" width="64" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="239.41" y="368.4" text-anchor="middle">Atlas</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="O"><rect x="419.86" y="343" width="87.24" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="463.48" y="368.4" text-anchor="middle">Operator</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="K"><rect x="547.1" y="343" width="98.12" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="596.16" y="368.4" text-anchor="middle">AWS KMS</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="M"><rect x="-37.01" y="0" width="74.01" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="25.4" text-anchor="middle">metald</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="A"><rect x="207.41" y="0" width="64" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="239.41" y="25.4" text-anchor="middle">Atlas</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="O"><rect x="419.86" y="0" width="87.24" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="463.48" y="25.4" text-anchor="middle">Operator</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="K"><rect x="547.1" y="0" width="98.12" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="596.16" y="25.4" text-anchor="middle">AWS KMS</text></g></g></g></svg></div>
+<h2 id="recovery">Automatic recovery</h2>
+<p>Recovery is needed when the TPM fails, is cleared, or the disks move to another server. It needs no person.</p>
+<div class="diagram" role="img" aria-label="The sync reports locked. Atlas skips capacity and VM states and queues the unlock job at the front. The job reads the KMS copy, calls KMS Decrypt and sends the key to metald, which unlocks, rotates the key, seals it to its TPM and starts VMs." style="--diagram-width: 811px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-sequence" viewBox="0 0 811 366" width="811" height="366" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="sequence"><g transform="translate(45.01,8)"><g class="pele-lifelines" fill="none" stroke="var(--_b)"><path class="pele-lifeline" data-id="M" d="M0,41V309"/><path class="pele-lifeline" data-id="A" d="M359.44,41V309"/><path class="pele-lifeline" data-id="K" d="M708.26,41V309"/></g><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-message" data-id="i0"><path d="M0,81H352.44" stroke-dasharray="4 4"/><path class="pele-marker" d="M359.44,81L351.44,84.36L351.44,77.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i1"><path d="M359.44,95H381.44A6,6 0 0 1 387.44,101V111A6,6 0 0 1 381.44,117H366.44"/><path class="pele-marker" d="M359.44,117L367.44,113.64L367.44,120.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i2"><path d="M359.44,151H7"/><path class="pele-marker" d="M0,151L8,147.64L8,154.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i3"><path d="M359.44,185H701.26"/><path class="pele-marker" d="M708.26,185L700.26,188.36L700.26,181.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i4"><path d="M708.26,219H366.44" stroke-dasharray="4 4"/><path class="pele-marker" d="M359.44,219L367.44,215.64L367.44,222.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i5"><path d="M359.44,253H7"/><path class="pele-marker" d="M0,253L8,249.64L8,256.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i6"><path d="M0,267H22A6,6 0 0 1 28,273V283A6,6 0 0 1 22,289H7"/><path class="pele-marker" d="M0,289L8,285.64L8,292.36Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="i0"><text x="179.72" y="72.2" text-anchor="middle">sync: locked</text></g><g class="pele-edge-label" data-id="i1"><text x="538.85" y="110.2" text-anchor="middle">skip capacity and VM states, queue unlock job at front</text></g><g class="pele-edge-label" data-id="i2"><text x="179.72" y="142.2" text-anchor="middle">read KMS copy and pool GUID</text></g><g class="pele-edge-label" data-id="i3"><text x="533.85" y="176.2" text-anchor="middle">Decrypt</text></g><g class="pele-edge-label" data-id="i4"><text x="533.85" y="210.2" text-anchor="middle">key</text></g><g class="pele-edge-label" data-id="i5"><text x="179.72" y="244.2" text-anchor="middle">unlock with key</text></g><g class="pele-edge-label" data-id="i6"><text x="184.72" y="282.2" text-anchor="middle">check pool GUID, unlock, rotate, seal to TPM, start VMs</text></g></g><g class="pele-nodes"><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="M"><rect x="-37.01" y="309" width="74.01" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="334.4" text-anchor="middle">metald</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="A"><rect x="327.44" y="309" width="64" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="359.44" y="334.4" text-anchor="middle">Atlas</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="K"><rect x="659.2" y="309" width="98.12" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="708.26" y="334.4" text-anchor="middle">AWS KMS</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="M"><rect x="-37.01" y="0" width="74.01" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="25.4" text-anchor="middle">metald</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="A"><rect x="327.44" y="0" width="64" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="359.44" y="25.4" text-anchor="middle">Atlas</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="K"><rect x="659.2" y="0" width="98.12" height="41" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="708.26" y="25.4" text-anchor="middle">AWS KMS</text></g></g></g></svg></div>
 <ol>
-<li><b>See it.</b> The sync of the Metal Server fails with "data locked".</li>
-<li><b>Confirm.</b> An operator checks that the server is ours, for example with the provider server ID, and clicks Recover.</li>
-<li><b>Decrypt.</b> Atlas reads the pool GUID and the KMS copy from metald. It calls KMS Decrypt with the stored key ARN and <code>RSAES_OAEP_SHA_256</code>.</li>
-<li><b>Unlock.</b> Atlas sends the envelope to metald through the API, which uses mutual TLS. metald checks the version, its own pool GUID and exactly 32 key bytes. Then it loads the key, seals it to its own TPM, rotates it and starts the VMs.</li>
+<li><b>Sync.</b> The sync response says the data is locked. Atlas stores no capacity and no VM states, so the host leaves placement within 2 minutes.</li>
+<li><b>Queue.</b> Atlas queues the unlock job with <code>at_front=True</code> and a fixed job ID, so only one job runs for each host.</li>
+<li><b>Decrypt.</b> The job reads the KMS copy from metald and calls KMS Decrypt.</li>
+<li><b>Unlock.</b> The job sends the key to metald. metald checks the pool GUID, loads the key and mounts the datasets.</li>
+<li><b>Rotate.</b> metald makes a new key, saves its TPM and KMS copies as pending, runs <code>zfs change-key</code>, then makes the pending copies current. After a crash, the next unlock tries both keys.</li>
+<li><b>Done.</b> metald starts VMs. The next sync returns capacity again.</li>
 </ol>
-<p>When Atlas is down, an operator with a separate IAM role does the same steps by hand:</p>
-<pre><code>aws kms decrypt --key-id &lt;stored ARN&gt; \
-  --encryption-algorithm RSAES_OAEP_SHA_256 \
-  --ciphertext-blob fileb://&lt;copy&gt; --query Plaintext --output text \
-  | base64 -d | ssh &lt;host&gt; metald disk unlock</code></pre>
-<p class="note">The Atlas controller does not run on a ZFS pool and is not encrypted. So Atlas can always recover a Metal host.</p>
-
-<h2 id="rotation">Key rotation</h2>
-<p>After a recovery, the wrapping key has passed through Atlas, so metald replaces it. <code>zfs change-key</code> wraps the ZFS data keys again with a new wrapping key. It does not rewrite the data.</p>
-<ol>
-<li>Make the new key. Save its TPM copy and KMS copy as the <b>pending</b> copies.</li>
-<li>Run <code>zfs change-key</code> on each of the 5 encryption roots.</li>
-<li>Check that the new key loads on all 5. Make the pending copies current and remove the old ones.</li>
-</ol>
-<p>If the host stops in the middle, some datasets can have the new key and some the old key. So the next unlock tries the pending key, then the current key, on each dataset. Then it finishes the rotation. Only one recovery runs at a time for each host.</p>
-
-<h2 id="failures">What happens when</h2>
-<table>
-<tr><th>Event</th><th>Result</th><th>Action</th></tr>
-<tr><td>Normal reboot</td><td>The TPM unlocks the data. VMs start.</td><td>None</td></tr>
-<tr><td>Kernel or firmware update</td><td>The TPM unlocks the data. The copy is not bound to the boot state.</td><td>None</td></tr>
-<tr><td>TPM chip fails</td><td>metald runs in locked mode. The sync fails with "data locked" within 30 s.</td><td>Recover in Atlas</td></tr>
-<tr><td>Server dies, disks move to a new server</td><td>The new TPM cannot unseal. metald runs in locked mode.</td><td>Confirm the server, then recover in Atlas</td></tr>
-<tr><td>Atlas is down during a TPM failure</td><td>metald stays in locked mode.</td><td>Manual recovery with the operator IAM role</td></tr>
-<tr><td>Host stops during rotation</td><td>The next unlock tries both keys and finishes the rotation.</td><td>None</td></tr>
-<tr><td>A disk is pulled and taken away</td><td>VM data cannot be read without the TPM or KMS.</td><td>None</td></tr>
-</table>
-
-<h2 id="vms">VMs and migration</h2>
-<h3>One key for each host</h3>
-<p>Metal makes each VM disk as a ZFS clone of a base image. A clone is fast and small, because it shares blocks with its image. A clone always uses the key of its image. So a VM cannot have its own key and still be a clone. For this reason, the flag is on the host and there is one key for each host.</p>
-<h3>Migration</h3>
-<p>Metal migrates a VM with a normal <code>zfs send</code>, not a raw send. ZFS decrypts the data on the source, and the destination encrypts it with its own key. So each host keeps its own key, and the migration code does not change.</p>
-<p>Encryption is best effort, so Atlas does not limit migration. A VM that moves to a host without a TPM is stored there unencrypted.</p>
+<p>If the job fails, it logs once and does not retry at each sync.</p>
 
 <h2 id="changes">What changes</h2>
 <table>
 <tr><th>Part</th><th>Change</th></tr>
-<tr><td><code>install-metal-storage.sh</code></td><td>When the host has a TPM: create the 5 datasets encrypted, seal the key, save both copies, encrypt swap. Create <code>metal/machines</code> on every new host.</td></tr>
-<tr><td>metald</td><td>Unlock from the TPM at start. Locked mode until the data is unlocked. API to read the KMS copies and to unlock. <code>metald disk unlock</code> for the manual path. Safe rotation.</td></tr>
-<tr><td>metald sync</td><td>New optional field <code>has_tpm</code>. A "data locked" error while the data is locked.</td></tr>
-<tr><td>Atlas Metal Server</td><td>Read-only check <code>has_tpm</code>, filled from the sync. Recover action.</td></tr>
-<tr><td>Atlas Settings</td><td>KMS key ARN, public key and IAM credentials with <code>kms:Decrypt</code> on that key only.</td></tr>
+<tr><td><code>install-metal-storage.sh</code></td><td>With a TPM: create the 5 datasets encrypted, seal the key, save both copies, encrypt swap.</td></tr>
+<tr><td>metald</td><td>TPM unlock at start, locked mode, unlock API, key rotation.</td></tr>
+<tr><td>metald sync</td><td>New optional fields: <code>has_tpm</code> and the locked state.</td></tr>
+<tr><td>Atlas sync</td><td>When locked: skip capacity and VM states, queue the unlock job.</td></tr>
+<tr><td>Atlas Metal Server</td><td>Read-only check <code>has_tpm</code>.</td></tr>
+<tr><td>Atlas Settings</td><td>KMS key ARN, public key, IAM credentials with <code>kms:Decrypt</code> on that key only.</td></tr>
 </table>
-<p>Guest memory is ordinary host memory, so the host can write it to swap. On an encrypted host, swap is encrypted with a new random key at each boot (a <code>/etc/crypttab</code> swap entry). The key is never stored, so swap contents cannot be read after a power-off.</p>
 
 <h2 id="phases">Phases</h2>
-<p>Each phase ships alone and leaves every host in a valid state.</p>
 <div class="timeline">
 <div class="step next">
-<h3>1. Encryption on new hosts <span class="tag">next</span></h3>
-<p>TPM detection in setup, the TPM unlock and locked mode in metald, <code>has_tpm</code> in the sync and on the Metal Server, encrypted swap, and manual recovery with <code>metald disk unlock</code>.</p>
-<p><b>Done when:</b> a host without a TPM sets up unencrypted, as today. A dev host with a TPM sets up encrypted and unlocks by TPM at reboot. After the TPM is cleared, metald runs in locked mode and the sync fails with "data locked". Manual recovery brings the host back. The same works after the disks move to a second machine. A disk benchmark runs before and after.</p>
-<p><b>Rollback:</b> the change affects new hosts only. To undo an encrypted host, drain it and rebuild it with encryption turned off in setup.</p>
+<h3>1. New hosts <span class="tag">next</span></h3>
+<p>Setup with a TPM, metald unlock and locked mode, <code>has_tpm</code>, and the automatic recovery.</p>
+<p><b>Done when:</b> a host with a TPM unlocks at reboot. After the TPM is cleared, the host recovers by itself. A host without a TPM sets up as today.</p>
 </div>
 <div class="step">
-<h3>2. Recover action in Atlas</h3>
-<p>The Recover button, operator confirmation of the server, KMS Decrypt in Atlas, the unlock call to metald and an audit record.</p>
-</div>
-<div class="step">
-<h3>3. Old hosts</h3>
-<p>ZFS cannot encrypt a dataset that already exists. So each old host with a TPM is rebuilt, one at a time. Old hosts without a TPM stay as they are.</p>
-<ol>
-<li>Put the host in maintenance. Move its VMs off with live migration.</li>
-<li>Block new uploads and wait for running uploads to end. Stop metald.</li>
-<li>Destroy the data datasets. Keep <code>metal/state</code>, so the configuration and TLS files stay.</li>
-<li>Erase the free space of the disks, because old unencrypted blocks stay on them.</li>
-<li>Create the 5 encrypted datasets, start metald and take VMs again.</li>
-</ol>
+<h3>2. Old hosts with a TPM</h3>
+<p>ZFS cannot encrypt existing data. Drain the host with live migration, destroy the data datasets, erase free space, create them encrypted and take VMs again. <code>metal/state</code> stays.</p>
 </div>
 </div>
 
-<h2 id="limits">Not covered</h2>
+<h2 id="risks">Accepted risks</h2>
 <ul>
-<li><b>Sleep snapshots and Machine images</b> in the object store. metald reads them through ZFS, so they upload decrypted. A later plan can encrypt them before upload.</li>
-<li><b>The host identity.</b> The TLS key of the host is on the unencrypted <code>metal/state</code>, as it is today. Someone with the disks can act as the host towards Atlas. So the Recover action always needs an operator to confirm the server.</li>
-<li><b>Hosts without a TPM.</b> They stay unencrypted, and so does a VM that moves to one.</li>
-<li><b>The root disk.</b> It holds the operating system and logs. With encrypted swap, it holds no readable VM data.</li>
-<li><b>Someone who boots the same server</b> with a different operating system. That needs the TPM copy bound to Secure Boot state (PCR 7).</li>
-<li><b>Old disk copies.</b> ZFS writes copy-on-write, so rotation does not remove old wrapped keys from free blocks. Rotation stops future use of the old key. It does not lock out someone who already has a copy of the disks and the old key.</li>
-</ul>
-
-<h2 id="open">Open questions</h2>
-<div class="ask"><strong>KMS access.</strong> Atlas holds IAM credentials with <code>kms:Decrypt</code>. Someone with those credentials and the stolen disks can read the data. The plan limits the credentials to one key, alerts on each Decrypt in CloudTrail and keeps the credentials off the Metal hosts.</div>
-<ul>
-<li>Phase 1 needs a development host with a TPM. The current development hosts have none.</li>
-<li>How much does encryption slow the VM disks? Phase 1 measures it.</li>
-</ul>
-
-<h2 id="sources">Sources</h2>
-<ul>
-<li><a href="https://openzfs.github.io/openzfs-docs/man/master/8/zfs-load-key.8.html">OpenZFS zfs-load-key(8)</a>: encryption roots, clones, <code>change-key</code>.</li>
-<li><a href="https://openzfs.github.io/openzfs-docs/man/master/8/zfs-send.8.html">OpenZFS zfs-send(8)</a> and <a href="https://openzfs.github.io/openzfs-docs/man/master/8/zfs-receive.8.html">zfs-receive(8)</a>: streams and encryption.</li>
-<li><a href="https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html">systemd-creds(1)</a>: TPM2 sealing.</li>
-<li><a href="https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html">AWS KMS Decrypt</a> and the <a href="https://docs.aws.amazon.com/cli/latest/reference/kms/decrypt.html">AWS CLI decrypt command</a>.</li>
+<li><b>Automatic unlock.</b> Whoever runs our disks with our <code>metal/state</code> gets the key from Atlas.</li>
+<li><b>Rescue boot.</b> The TPM copy has no boot-state binding, so another OS on the same server can unseal it.</li>
+<li><b>Migration.</b> A VM that moves to a host without a TPM is stored there unencrypted.</li>
+<li><b>Object store.</b> Sleep snapshots and Machine images upload decrypted.</li>
+<li><b>Atlas down.</b> A locked host stays locked until Atlas is back.</li>
 </ul>
 </main>
 </body>
