@@ -133,7 +133,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 <ol>
 <li><b>Sync.</b> The sync response says the data is locked. Atlas stores no capacity and no VM states, so the host leaves placement within 2 minutes.</li>
 <li><b>Queue.</b> Atlas queues the unlock job with <code>at_front=True</code> and a fixed job ID, so only one job runs for each host.</li>
-<li><b>Decrypt.</b> The job reads the KMS copy from metald and calls KMS Decrypt.</li>
+<li><b>Decrypt.</b> The job checks that the server is still Running in Atlas. Then it reads the KMS copy from metald and calls KMS Decrypt.</li>
 <li><b>Unlock.</b> The job sends the key to metald. metald checks the pool GUID, loads the key and mounts the datasets.</li>
 <li><b>Rotate.</b> metald makes a new key, saves its TPM and KMS copies as pending, runs <code>zfs change-key</code>, then makes the pending copies current. After a crash, the next unlock tries both keys.</li>
 <li><b>Done.</b> metald starts VMs. The next sync returns capacity again.</li>
@@ -166,7 +166,7 @@ nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
 
 <h2 id="risks">Accepted risks</h2>
 <ul>
-<li><b>Automatic unlock.</b> Whoever runs our disks with our <code>metal/state</code> gets the key from Atlas.</li>
+<li><b>Automatic unlock.</b> While a server is Running in Atlas, whoever runs its disks gets the key from Atlas. Atlas syncs only Running servers, so a retired server (Stopped or Deleted) never gets the key.</li>
 <li><b>Rescue boot.</b> The TPM copy has no boot-state binding, so another OS on the same server can unseal it.</li>
 <li><b>Migration.</b> A VM that moves to a host without a TPM is stored there unencrypted.</li>
 <li><b>Object store.</b> Sleep snapshots and Machine images upload decrypted.</li>
