@@ -103,9 +103,11 @@
   "size": { "cpu_count": 64, "memory_mib": 524288, "disk_gib": 3500 },
   "public_ipv4_address": "203.0.113.10",
   "private_ipv4_address": "10.0.0.10",
+  "wireguard_ip_address": "fdab:1:a305:77e1:9e93:18b0:7224:f795",
   "tags": { "rack": "r1" }
 }</pre>
 <p class="muted">The values are examples. The response never contains the address or the credentials of the BMC.</p>
+<p><code>wireguard_ip_address</code> is the private IPv6 address of the host in the WireGuard network between hosts. It opens no new access: the host firewall still accepts SSH on it only from Atlas.</p>
 
 <h3>Power actions</h3>
 <ul>
