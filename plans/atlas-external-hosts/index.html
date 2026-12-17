@@ -33,7 +33,7 @@
 <h1>Let a tenant control the power of its own host</h1>
 <p class="muted">Plan. No code yet. 17 December 2026.</p>
 
-<p>Atlas manages physical hosts that run virtual machines (VMs). Today only an operator can see a host and change its power. Some hosts now belong to one tenant. That tenant must be able to list its hosts, read their details, and turn them on, turn them off or reboot them.</p>
+<p>Atlas manages physical hosts that run virtual machines (VMs). Today only an operator can see a host and change its power. Some hosts now belong to one tenant. That tenant must be able to list its hosts, read their details, change their tags, and turn them on, turn them off or reboot them.</p>
 <p>Atlas calls such a host <strong>externally managed</strong>. The operator sets it up in the same way as all other hosts. Atlas then keeps all VMs and images away from it.</p>
 
 <h2>What is different on these hosts</h2>
@@ -44,6 +44,7 @@
 <tr><td>New VMs and migrations</td><td>Yes</td><td>Never</td></tr>
 <tr><td>Cached images and memory snapshots</td><td>Yes</td><td>Never</td></tr>
 <tr><td>Who can change its power</td><td>System Manager</td><td>System Manager, and the tenant that manages it</td></tr>
+<tr><td>Who can change its tags</td><td>System Manager</td><td>System Manager, and the tenant that manages it</td></tr>
 <tr><td>"Host down" alert</td><td>Yes</td><td>Yes, the same</td></tr>
 </table></div>
 
@@ -90,6 +91,7 @@
 <tr><td><code>POST /hosts/{id}/actions/power-on</code></td><td>Turns the host on</td></tr>
 <tr><td><code>POST /hosts/{id}/actions/power-off</code></td><td>Turns the host off</td></tr>
 <tr><td><code>POST /hosts/{id}/actions/reboot</code></td><td>Reboots the host</td></tr>
+<tr><td><code>PATCH /hosts/{id}/tags</code></td><td>Adds, changes and removes tags</td></tr>
 </table></div>
 <pre>GET /api/atlas/hosts/{id}
 
@@ -125,9 +127,23 @@
 </table></div>
 <p class="muted">These are the Redfish reset types. Redfish is the standard API of a BMC. A forced action can lose data that is not on disk yet.</p>
 
+<h3>Tags</h3>
+<p>A value adds or changes a tag. <code>null</code> removes it. Tags that the request does not name stay as they are.</p>
+<pre>PATCH /api/atlas/hosts/{id}/tags
+
+{ "role": "postgres", "old-label": null }</pre>
+<ul>
+<li>The response is the host with its new tags.</li>
+<li>The tag limits stay the same: at most 32 tags for each host.</li>
+<li>The tenant can also change tags that a System Manager added.</li>
+<li>Host tags decide only where VMs go. These hosts get no VMs, so a tag change there moves nothing.</li>
+<li>Before a System Manager turns off the check, they must review the tags. After that, placement uses the tags again.</li>
+</ul>
+
 <h3>Errors</h3>
 <div class="table"><table>
 <tr><th>Status</th><th>When</th></tr>
+<tr><td><code>400</code></td><td>A tag breaks a limit</td></tr>
 <tr><td><code>404</code></td><td>The host does not exist, belongs to another tenant, or is not externally managed</td></tr>
 <tr><td><code>409</code></td><td>The setup of the host still runs</td></tr>
 <tr><td><code>503</code></td><td>The power function raised an error. The response has a short message without BMC details. The full error goes to the Atlas error log.</td></tr>
@@ -140,7 +156,7 @@
 <ol>
 <li>Add the fields, the checks and the dialog inputs.</li>
 <li>Add the placement filter, the empty image list and the alert change.</li>
-<li>Add <code>force</code>, the API routes, the generated client and the docs.</li>
+<li>Add <code>force</code>, the API routes with tags, the generated client and the docs.</li>
 </ol>
 
 <h2>Tests</h2>
@@ -151,6 +167,7 @@
 <li>Tenant 0 can control a host that it manages. It gets <code>404</code> for the power of a normal host.</li>
 <li>Atlas refuses the check on a host that has a VM.</li>
 <li>A forced action sends only the forced reset type.</li>
+<li>A tag change keeps the tags that the request does not name.</li>
 </ul>
 
 <h2>Not in this plan</h2>
