@@ -99,15 +99,16 @@
 <h3>Part 3. Call Central without DNS</h3>
 <p>Repositories: <code>frappe/central</code> and <code>frappe/cargo</code>. Proposed.</p>
 <p>Pilot calls Central through a small command in the image, <code>bench-domain-provider</code>. The command already reads the URL of Central from the <strong>server metadata</strong>. This is data that a server reads from a local address, so it needs no DNS. Central can put its own IP address there too.</p>
-<pre><code>pilot-central-address = {"host": "dashboard.frappe.io", "ipv4": ["&lt;address of Central&gt;"]}</code></pre>
+<pre><code>pilot-central-address = {"host": "dashboard.frappe.io", "ipv4": ["&lt;address 1&gt;", "&lt;address 2&gt;"]}</code></pre>
 <ol>
-  <li>When Central makes a server, it finds its own public address and adds this value. If it finds no public address, it adds nothing.</li>
+  <li>Central asks DNS for its own name and keeps all the public addresses in its cache for 1 hour. It does not cache an empty answer.</li>
+  <li>When Central makes a server, it adds all these addresses to the metadata. If it has none, it adds nothing.</li>
   <li>The command asks DNS first, with a limit of 2 seconds.</li>
-  <li>If DNS gives no answer, the command connects to the address from the metadata.</li>
+  <li>If DNS gives no answer, the command tries each address from the metadata in order, until one connects.</li>
   <li>If the metadata has no address, the command depends on DNS only, as today.</li>
 </ol>
 <ul>
-  <li><strong>A change of the IP address is safe.</strong> DNS always comes first, so a server with working DNS never uses the old address. Central does not need to update old servers.</li>
+  <li><strong>A change of the IP address is safe.</strong> DNS always comes first, so a server with working DNS never uses the old address. Central does not need to update old servers. A new server gets an address that is at most 1 hour old.</li>
   <li><strong>A wrong address cannot get the token.</strong> The command still checks the certificate for the host name of Central. A test call to Central by address passed this check.</li>
   <li><strong>The <code>bootstrapped</code> flag of Pilot cannot decide this.</strong> Pilot sets the flag at the first start, before the rename. At the time of the rename, the flag is already on.</li>
   <li>The command reads the metadata itself, so Pilot does not need to pass an environment variable.</li>
