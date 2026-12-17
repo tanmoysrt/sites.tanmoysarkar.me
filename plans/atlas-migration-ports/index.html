@@ -31,7 +31,7 @@
 <body>
 <main>
 <h1>One port for each VM migration</h1>
-<p class="muted">Plan. No code is written. 17 December 2026.</p>
+<p class="muted">Plan. The code is in <a href="https://github.com/frappe/atlas/pull/826">pull request #826</a>. 17 December 2026.</p>
 
 <p>Atlas runs virtual machines (VMs) on physical hosts. Each host runs a service named metald. A migration moves a VM to another host. The metald on the destination host copies the VM disk from the metald on the source host.</p>
 <p>Today a source host sends one disk copy at a time. This plan gives each migration its own port, so that up to 100 migrations can copy at the same time.</p>
@@ -123,8 +123,8 @@
 <li>A finished or cancelled migration frees its port.</li>
 </ul>
 
-<h2>Open decision</h2>
-<p><strong>Can the formal model stay as it is?</strong> The migration model has no ports. It treats a refused step as a step to try again. Recommendation: no model change. A person must confirm this.</p>
+<h2>Formal model</h2>
+<p><strong>The formal model stays unchanged.</strong> The migration model has no ports. It treats a refused step as a step to try again.</p>
 
 <h2>Sources</h2>
 <ul>
