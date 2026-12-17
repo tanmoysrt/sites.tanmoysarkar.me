@@ -109,7 +109,7 @@
 <ul>
 <li>A power action always goes through the BMC, the small controller in the host that works while the host is off. Atlas never uses SSH for it.</li>
 <li>Atlas calls the power function of the configured provider. It does not check which provider that is. If the provider cannot do the action, its power function raises an error.</li>
-<li>An action returns <code>202</code> immediately. The tenant then reads the host until <code>power_state</code> changes.</li>
+<li>An action returns <code>202</code> immediately. After a power on or a power off, the tenant reads the host until <code>power_state</code> changes. A reboot can leave <code>power_state</code> at <code>On</code>, so <code>202</code> only means that the BMC accepted the reboot.</li>
 <li>Each action adds a comment to the Metal Server with the ID of the tenant that asked for it.</li>
 </ul>
 
