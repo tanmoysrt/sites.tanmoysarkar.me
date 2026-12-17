@@ -56,7 +56,7 @@
 <p>The clock fix works. From 8 to 14 December, 24% to 40% of the new servers each day gave a 401 in their first 15 minutes. From 15 to 17 December, none did. Servers made before the fix still give some 401 errors until they get a new Pilot.</p>
 
 <h2>The design</h2>
-<p>Pilot first tests that the server can reach the internet. Then it does the rename. If Central gives no answer, Pilot tries again in the same task. Central retries only what the task cannot solve, such as a lock.</p>
+<p>Pilot first tests that the server can reach the internet. Then it does the rename. If DNS is not ready, the call to Central uses an address that came with the server. If Central still gives no answer, Pilot tries again in the same task. Central retries only what the task cannot solve, such as a lock.</p>
 <figure>
   <img src="after.png" width="1362" height="666" alt="After the change. Central asks the Pilot API for the rename, and the API queues it. The task first opens a connection to 1.1.1.1 or 8.8.8.8. Then it does the rename, and tries again if Central gives no answer. Central checks the name and sets the route.">
   <figcaption>After the change. The green parts are new behavior.</figcaption>
@@ -96,9 +96,24 @@
 <p><strong>Why a connection and not the <code>ping</code> command.</strong> The site image starts from Ubuntu 24.04 minimal, and the package list of that image has no <code>ping</code>. A TCP connection to port 53 on the same addresses gives the same answer. It needs no new package and no extra rights.</p>
 <p><strong>IPv4 is always there on a new server.</strong> Atlas, which runs the servers, gives each one a default IPv4 route through the NAT of its host. Central asks for this access each time it makes a server. A server with its own public IPv4 address uses that address instead. A customer can turn the access off later, but the first rename is done by then.</p>
 
-<h3>Part 3. Image: a shorter limit for each call</h3>
-<p>Repository: <code>frappe/cargo</code>. Proposed. This is a change of 1 line.</p>
-<p>Pilot calls Central through a small command, <code>bench-domain-provider</code>. This command has 10 tries, and each try can take 30 seconds. But Pilot stops the command after 30 seconds. So if the first try hangs, the other 9 never run. A limit of 8 seconds lets it try again in that time. This limit does not cover a slow DNS lookup, and the retry in Part 2 does. Central can safely get the same route request again.</p>
+<h3>Part 3. Call Central without DNS</h3>
+<p>Repositories: <code>frappe/central</code> and <code>frappe/cargo</code>. Proposed.</p>
+<p>Pilot calls Central through a small command in the image, <code>bench-domain-provider</code>. The command already reads the URL of Central from the <strong>server metadata</strong>. This is data that a server reads from a local address, so it needs no DNS. Central can put its own IP address there too.</p>
+<pre><code>pilot-central-address = {"host": "dashboard.frappe.io", "ipv4": ["&lt;address of Central&gt;"]}</code></pre>
+<ol>
+  <li>When Central makes a server, it finds its own public address and adds this value. If it finds no public address, it adds nothing.</li>
+  <li>The command asks DNS first, with a limit of 2 seconds.</li>
+  <li>If DNS gives no answer, the command connects to the address from the metadata.</li>
+  <li>If the metadata has no address, the command depends on DNS only, as today.</li>
+</ol>
+<ul>
+  <li><strong>A change of the IP address is safe.</strong> DNS always comes first, so a server with working DNS never uses the old address. Central does not need to update old servers.</li>
+  <li><strong>A wrong address cannot get the token.</strong> The command still checks the certificate for the host name of Central. A test call to Central by address passed this check.</li>
+  <li><strong>The <code>bootstrapped</code> flag of Pilot cannot decide this.</strong> Pilot sets the flag at the first start, before the rename. At the time of the rename, the flag is already on.</li>
+  <li>The command reads the metadata itself, so Pilot does not need to pass an environment variable.</li>
+  <li>The address gets its own metadata value, because each value has a limit of 1 KiB.</li>
+</ul>
+<p>The command also needs a shorter limit for each call. It has 10 tries of 30 seconds, but Pilot stops it after 30 seconds. So if the first try hangs, the other 9 never run. The new limit is 8 seconds. Central can safely get the same route request again.</p>
 
 <h3>Part 4. Central: check the admin domain task</h3>
 <p>Repository: <code>frappe/central</code>. Proposed. Central stores the ID of the admin domain task but never reads its result. It must read the result and ask again if the task failed.</p>
@@ -107,8 +122,10 @@
 <ol>
   <li>Finish Part 1 and deploy it. It helps old and new servers at once.</li>
   <li>Retry the 2 sites that are stuck now. Part 1 does not pick up a rename that already stopped.</li>
-  <li>Merge Parts 2 and 3, and build a new image. Only servers made from the new image get them.</li>
-  <li>Make 1 test server from the new image and block DNS on it for 40 seconds. The rename must finish with no retry from Central.</li>
+  <li>Deploy the Central half of Part 3. Old servers ignore the new metadata value.</li>
+  <li>Merge Part 2 and the image half of Part 3, and build a new image. Only servers made from the new image get them.</li>
+  <li>Make 1 test server from the new image and block DNS on it for 40 seconds. The rename must finish on its first try, through the address from the metadata.</li>
+  <li>Do the same test with no address in the metadata. The rename must finish in the same task, with no retry from Central.</li>
   <li>Do Part 4.</li>
   <li>Measure for 7 days.</li>
 </ol>
@@ -126,7 +143,7 @@
 
 <h2>Limits and open questions</h2>
 <ul>
-  <li><strong>Why DNS is slow is not known yet.</strong> New servers resume from a memory snapshot that was taken with no internet. A 10-minute packet capture on 2 hosts saw no new server start, so it must run again. This plan works without the answer, but a fix there would make the wait shorter.</li>
+  <li><strong>Why DNS is slow is not known yet.</strong> New servers resume from a memory snapshot that was taken with no internet. A 10-minute packet capture on 2 hosts saw no new server start, so it must run again. This plan works without the answer, but a fix there also helps every other program on the server.</li>
   <li><strong>The task holds the site lock while it tries.</strong> A backup that starts in those 2 minutes can be refused.</li>
   <li><strong>Zero failures is not possible.</strong> If Central or the proxy is down for 60 minutes, the rename stops with an error, and a person must retry it.</li>
 </ul>
