@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Site rename reliability</title>
+<meta name="description" content="Plan to make each new site get its chosen name within about 2 minutes, with no stuck sites and no false errors.">
+<style>
+  :root { --text: #1f2328; --muted: #5d6670; --line: #d6dbe0; --soft: #f5f6f8; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #fff; color: var(--text); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 16px 96px; }
+  header p { color: var(--muted); margin: 4px 0; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 22px; margin: 48px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 28px 0 8px; }
+  p, li { max-width: 72ch; }
+  code { font-family: var(--mono); font-size: 0.88em; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
+  pre { font-family: var(--mono); font-size: 13px; background: var(--soft); padding: 12px 14px; border-radius: 6px; overflow-x: auto; line-height: 1.5; }
+  pre code { padding: 0; background: none; font-size: inherit; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 12px 0; }
+  th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); font-size: 13px; }
+  .table-wrap, figure { overflow-x: auto; }
+  figure { margin: 20px 0 28px; }
+  figure img { width: 100%; min-width: 560px; height: auto; display: block; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Site rename reliability</h1>
+  <p>Status: proposed. The Central retry change is written and its tests pass. It is not deployed.</p>
+  <p>Goal: each new site gets its chosen name within about 2 minutes. No site stays stuck, and an error means a real problem.</p>
+</header>
+
+<h2>The problem</h2>
+<p><strong>Central</strong> is the Frappe Cloud control app. <strong>Pilot</strong> is the program that manages the sites on each server. A new server starts from an image that already has a site with the name <code>site.local</code>. When the customer opens the site for the first time, Central asks Pilot to rename it to the name that the customer chose.</p>
+<p>Central asks a few seconds after the server starts. At that time, the server often cannot use DNS yet. DNS finds the address of a host name, and Pilot needs it 2 times to call Central.</p>
+<figure>
+  <img src="today.png" width="1332" height="501" alt="Today. Central asks the Pilot API for the rename. The Pilot API calls Central to check the name, and this call needs DNS. Then the rename task calls Central to set the route, and this call also needs DNS.">
+  <figcaption>Today. Each red step fails when DNS is not ready.</figcaption>
+</figure>
+<p>About 3% of the renames between 26 October and 17 December 2026 recorded a failure. Central now hides most early refusals with retries, but a retry can wait 5 minutes or more. Some failures get no retry, and those sites stay stuck until a person acts.</p>
+
+<div class="table-wrap">
+<table>
+  <tr><th>Cause</th><th>Share of failures</th><th>State</th></tr>
+  <tr><td>401: the server clock was behind, so Pilot refused the token from Central</td><td>54%</td><td>Fixed for new servers on 14 December</td></tr>
+  <tr><td>The rename task failed. The probable cause is the route step. The logs are gone.</td><td>24%</td><td>Parts 1, 2 and 3</td></tr>
+  <tr><td>The server was deleted while Central retried</td><td>12%</td><td>False error. Part 1</td></tr>
+  <tr><td>503, a lock held by the hourly backup, or a cut connection</td><td>10%</td><td>Part 1</td></tr>
+</table>
+</div>
+<p>The clock fix works. From 8 to 14 December, 24% to 40% of the new servers each day gave a 401 in their first 15 minutes. From 15 to 17 December, none did. Servers made before the fix still give some 401 errors until they get a new Pilot.</p>
+
+<h2>The design</h2>
+<p>Pilot first tests that the server can reach the internet. Then it does the rename. If Central gives no answer, Pilot tries again in the same task. Central retries only what the task cannot solve, such as a lock.</p>
+<figure>
+  <img src="after.png" width="1362" height="666" alt="After the change. Central asks the Pilot API for the rename, and the API queues it. The task first opens a connection to 1.1.1.1 or 8.8.8.8. Then it does the rename, and tries again if Central gives no answer. Central checks the name and sets the route.">
+  <figcaption>After the change. The green parts are new behavior.</figcaption>
+</figure>
+
+<h3>Part 1. Central: retry without stuck sites</h3>
+<p>Repository: <code>frappe/central</code>. Written. All 117 tests of the site test module pass, and the new tests fail on the old code.</p>
+<ul>
+  <li>Central retries and checks each minute, not every 5 minutes.</li>
+  <li>It retries 401, 409, 422, every 5xx, a timeout and a cut connection.</li>
+  <li>Before a retry, it looks for a rename task that Pilot already accepted. So a lost answer does not start a second rename.</li>
+  <li>It stops without an error when the server was deleted.</li>
+  <li>It writes 1 error when a rename still fails 60 minutes after the first login.</li>
+</ul>
+<p>One item is not written yet. A name that is already in use also returns 409, with the code <code>site_name_conflict</code>. A retry cannot fix this, so Central must stop at once and show the error.</p>
+
+<h3>Part 2. Pilot: test the internet, then retry in the same task</h3>
+<p>Repository: <code>frappe/pilot</code>. Proposed.</p>
+<pre><code>class RenameSiteTask(Task):
+    def run(self) -> None:
+        self.require_production_privileges()
+        self.wait_for_internet()   # new: 1.1.1.1 or 8.8.8.8
+        self.rename_site()         # new: tries again if Central gives no answer</code></pre>
+<ol>
+  <li><strong>Internet test.</strong> Pilot opens a connection to <code>1.1.1.1</code> or <code>8.8.8.8</code>. One answer is enough. Each try has a limit of 2 seconds, and Pilot tries again after 1 second.</li>
+  <li><strong>Rename.</strong> Pilot does the rename steps of today.</li>
+  <li><strong>Retry in the same task.</strong> The internet test uses addresses, so it can pass before DNS works. If the route step then fails because Central gives no answer, Pilot waits 5 seconds and does the rename again.</li>
+</ol>
+<p>Pilot starts no new try later than 2 minutes after the task started. Then the task fails with a clear message, and Central sends the rename again.</p>
+<ul>
+  <li>The retry is safe. The route step comes before Pilot moves the site, so a failed try changes nothing on the site.</li>
+  <li>Pilot retries only <code>DomainProviderError</code>, which means no answer or a temporary error. A refused name gives <code>DomainConflictError</code>, and the task stops at once.</li>
+  <li>The rename request also checks the name with Central. If that check gets no answer, the request queues the task anyway. Central checks the name again in the route step.</li>
+  <li>The admin domain task gets the same test and the same retry. In a sample of 45 servers, this task failed on 8 because the route call got no answer in 30 seconds.</li>
+  <li>A server that does not use Central skips the internet test.</li>
+</ul>
+<p><strong>Why a connection and not the <code>ping</code> command.</strong> The site image starts from Ubuntu 24.04 minimal, and the package list of that image has no <code>ping</code>. A TCP connection to port 53 on the same addresses gives the same answer. It needs no new package and no extra rights.</p>
+<p><strong>IPv4 is always there on a new server.</strong> Atlas, which runs the servers, gives each one a default IPv4 route through the NAT of its host. Central asks for this access each time it makes a server. A server with its own public IPv4 address uses that address instead. A customer can turn the access off later, but the first rename is done by then.</p>
+
+<h3>Part 3. Image: a shorter limit for each call</h3>
+<p>Repository: <code>frappe/cargo</code>. Proposed. This is a change of 1 line.</p>
+<p>Pilot calls Central through a small command, <code>bench-domain-provider</code>. This command has 10 tries, and each try can take 30 seconds. But Pilot stops the command after 30 seconds. So if the first try hangs, the other 9 never run. A limit of 8 seconds lets it try again in that time. This limit does not cover a slow DNS lookup, and the retry in Part 2 does. Central can safely get the same route request again.</p>
+
+<h3>Part 4. Central: check the admin domain task</h3>
+<p>Repository: <code>frappe/central</code>. Proposed. Central stores the ID of the admin domain task but never reads its result. It must read the result and ask again if the task failed.</p>
+
+<h2>Order of work</h2>
+<ol>
+  <li>Finish Part 1 and deploy it. It helps old and new servers at once.</li>
+  <li>Retry the 2 sites that are stuck now. Part 1 does not pick up a rename that already stopped.</li>
+  <li>Merge Parts 2 and 3, and build a new image. Only servers made from the new image get them.</li>
+  <li>Make 1 test server from the new image and block DNS on it for 40 seconds. The rename must finish with no retry from Central.</li>
+  <li>Do Part 4.</li>
+  <li>Measure for 7 days.</li>
+</ol>
+
+<h2>How we know it works</h2>
+<div class="table-wrap">
+<table>
+  <tr><th>Check</th><th>Now</th><th>Target</th></tr>
+  <tr><td>Sites stuck after a failed rename</td><td>2</td><td>0</td></tr>
+  <tr><td>Renames finished within 2 minutes of the first login</td><td>Not measured. On 17 December, 25% started 45 seconds or more after the first login.</td><td>95%</td></tr>
+  <tr><td>Errors for deleted servers</td><td>12% of failures</td><td>0</td></tr>
+  <tr><td>New servers with a 401 in the first 15 minutes</td><td>0% since 15 December</td><td>0%</td></tr>
+</table>
+</div>
+
+<h2>Limits and open questions</h2>
+<ul>
+  <li><strong>Why DNS is slow is not known yet.</strong> New servers resume from a memory snapshot that was taken with no internet. A 10-minute packet capture on 2 hosts saw no new server start, so it must run again. This plan works without the answer, but a fix there would make the wait shorter.</li>
+  <li><strong>The task holds the site lock while it tries.</strong> A backup that starts in those 2 minutes can be refused.</li>
+  <li><strong>Zero failures is not possible.</strong> If Central or the proxy is down for 60 minutes, the rename stops with an error, and a person must retry it.</li>
+</ul>
+
+<h2>Other options</h2>
+<ul>
+  <li><strong>Rename when the server starts.</strong> Central puts the chosen name in the server data, and Pilot renames the site before it accepts requests. This removes most of the network calls. It is a larger change, so it is the next step only if the 95% target fails.</li>
+  <li><strong>Only retry from Central.</strong> This needs no Pilot change. But each refusal costs up to 1 minute, and the admin domain task still fails.</li>
+</ul>
+</main>
+</body>
+</html>
