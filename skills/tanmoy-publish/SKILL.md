@@ -31,8 +31,7 @@ The archive is the repository `tanmoysrt/sites.tanmoysarkar.me`, branch `main`. 
 - Build the page from the checkout root:
 
   ```sh
-  dotkit artifact build raw/<section>/<slug>/page.mdx -o <section>/<slug>/index.html \
-    --crumb "sites.tanmoysarkar.me=/" --crumb "<Section>=/<section>/"
+  dotkit artifact build raw/<section>/<slug>/page.mdx -o <section>/<slug>/index.html
   ```
 
 - A demo can have its own HTML, CSS and scripts, because it is interactive. Keep its assets in its folder, with relative paths.
