@@ -3,363 +3,186 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Frappe Cloud image build: faster builds, smaller pushes and pulls</title>
-<meta name="description" content="Brainstorm and plan to make Frappe Cloud bench image builds fast and to move fewer bytes on push and pull: measured baseline, root causes, ideas with verdicts, target layer layout, asset archives, cache-aware scheduling and phases.">
+<title>Frappe Cloud: faster image builds with fewer bytes to push and pull</title>
+<meta name="description" content="Plan: make Frappe Cloud bench image builds reuse earlier work, and make each push and pull move only the layers that changed.">
 <style>
-:root {
-  color-scheme: light dark;
-  --bg: #fbfbf9; --ink: #1f2226; --muted: #63676e; --line: #e2e0da; --code: #f1f0ec;
-  --accent: #2f6f62; --soft: #e9f3f0; --warn: #8a4f0f; --warn-soft: #fbf0e0; --bad: #9b2c2c;
-  --pele-bg: #fbfbf9; --pele-fg: #1f2226; --pele-muted: #63676e; --pele-line: #8a8e95;
-  --pele-surface: #f3f2ee; --pele-surface-alt: #eae9e4; --pele-border: #cdcac2; --pele-accent: #7fb3a6;
-  --pele-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --pele-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace; --pele-radius: 5px;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #16181a; --ink: #e4e2dd; --muted: #9ea2a8; --line: #2d3035; --code: #222529;
-    --accent: #8cc7b8; --soft: #1b2a27; --warn: #efc07c; --warn-soft: #31271a; --bad: #f19a9a;
-    --pele-bg: #16181a; --pele-fg: #e4e2dd; --pele-muted: #9ea2a8; --pele-line: #8a8d94;
-    --pele-surface: #212428; --pele-surface-alt: #292c31; --pele-border: #444850; --pele-accent: #8cc7b8;
-  }
-}
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.62 var(--pele-font); overflow-wrap: break-word; }
-main { max-width: 880px; margin: 0 auto; padding: 40px 16px 88px; }
-h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; }
-h2 { font-size: 22px; margin: 52px 0 8px; padding-top: 16px; border-top: 1px solid var(--line); }
-h3 { font-size: 17px; margin: 30px 0 6px; }
-p, li { max-width: 74ch; }
-.lead { color: var(--muted); font-size: 17px; margin-top: 0; }
-a { color: var(--accent); }
-code { font: 0.86em/1.4 var(--pele-font-mono); background: var(--code); padding: 0.1em 0.35em; border-radius: 4px; }
-pre { font: 13px/1.55 var(--pele-font-mono); background: var(--code); padding: 14px 16px; border-radius: 8px; overflow-x: auto; }
-pre code { background: none; padding: 0; }
-table { border-collapse: collapse; width: 100%; font-size: 14.5px; margin: 12px 0; display: block; overflow-x: auto; }
-th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
-th { font-weight: 600; white-space: nowrap; }
-td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.box { border-radius: 8px; padding: 12px 16px; margin: 16px 0; }
-.note { background: var(--soft); }
-.ask { background: var(--warn-soft); }
-.ask strong { color: var(--warn); }
-.diagram { margin: 16px 0; overflow-x: auto; }
-.diagram svg { min-width: min(var(--diagram-width, 520px), 520px); max-width: 100%; height: auto; }
-.tag { display: inline-block; font-size: 12px; line-height: 1.6; padding: 0 8px; border-radius: 10px; background: var(--code); color: var(--muted); white-space: nowrap; }
-.keep { background: var(--soft); color: var(--accent); }
-.drop { background: var(--warn-soft); color: var(--warn); }
-.kind { font-size: 12px; color: var(--muted); }
-nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
-@media (max-width: 620px) { nav ol { columns: 1; } }
-.pele .hot rect, .pele .hot polygon { stroke: var(--bad) !important; stroke-width: 1.6px !important; }
-.pele .new rect, .pele .new polygon { stroke: var(--accent) !important; stroke-width: 1.6px !important; }
+  :root { --text: #1d2125; --muted: #5f6770; --line: #d9dde2; --soft: #f4f5f7; --accent: #2457c5; --red: #b42318; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #fff; color: var(--text); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 16px 96px; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 22px; margin: 52px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 30px 0 8px; }
+  p, li { max-width: 72ch; }
+  li { margin-bottom: 6px; }
+  .muted, figcaption { color: var(--muted); }
+  a { color: var(--accent); }
+  code { font-family: var(--mono); font-size: 0.88em; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 12px 0; }
+  th, td { text-align: left; vertical-align: top; padding: 7px 12px 7px 0; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); }
+  td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  figure { margin: 20px 0 30px; overflow-x: auto; }
+  figure img { width: 100%; min-width: 620px; height: auto; display: block; }
+  figcaption { font-size: 14px; margin-top: 6px; }
+  .key { border-left: 3px solid var(--accent); padding: 2px 0 2px 14px; margin: 18px 0; }
 </style>
 </head>
 <body>
 <main>
-<h1>Frappe Cloud image build: faster builds, smaller pushes and pulls</h1>
-<p class="lead">Each deploy on Frappe Cloud builds a Docker image of a bench, pushes it to a registry and pulls it on the app servers. This page measures where the time and the bytes go, lists the ideas we brainstormed with a verdict for each, and proposes a design and an order of work.</p>
+<h1>Faster image builds, with fewer bytes to push and pull</h1>
+<p class="muted">Plan and brainstorm for Frappe Cloud. Nothing on this page is built yet. Numbers are from production data, read on 19 December 2026, unless they say "estimate".</p>
 
-<div class="box note"><strong>Status:</strong> brainstorm and proposal. Nothing on this page is built yet. Each number says if it was measured or estimated. Measured numbers come from production data on 2026-12-19, read-only.</div>
+<p>Frappe Cloud builds a Docker image for each deploy of a bench group. A build server makes the image and pushes it to a registry. Each app server that runs the bench then pulls the image.</p>
+<p>Today a build takes 356 s on average. The pull and the bench setup on the app server take 173 s more. There are about 2,750 builds each day. This plan makes most builds reuse the work of earlier builds, and makes each push and pull move only the parts that changed.</p>
 
-<nav><ol>
-<li><a href="#context">Context</a></li>
-<li><a href="#today">How a build works today</a></li>
-<li><a href="#measured">What we measured</a></li>
-<li><a href="#causes">Four root causes</a></li>
-<li><a href="#ideas">Idea board</a></li>
-<li><a href="#layers">Layer layout</a></li>
-<li><a href="#node">node_modules out of the image</a></li>
-<li><a href="#python">Python env: grouped layers</a></li>
-<li><a href="#assets">Asset archives</a></li>
-<li><a href="#islands">Islands</a></li>
-<li><a href="#cache">Cache across build servers</a></li>
-<li><a href="#push">Push and pull path</a></li>
-<li><a href="#risks">Hard questions</a></li>
-<li><a href="#open">Open questions</a></li>
-<li><a href="#phases">Phases and checks</a></li>
-<li><a href="#sources">Sources</a></li>
-</ol></nav>
-
-<h2 id="context">Context</h2>
-<p>A <b>release group</b> (a "bench group" in the dashboard) is a set of Frappe apps at fixed commits. When a user deploys it, Press makes a <b>deploy candidate</b>, a frozen copy of the apps, their commits and the dependency versions. A <b>build</b> turns the candidate into one Docker image for each CPU architecture. The app servers then pull that image and start the bench from it.</p>
-<p>Builds happen often. In 7 days there were 19,354 successful builds and 1,100 failed builds, about 2,750 builds each day. A build takes 356 s on average. Then the app server needs about 173 s more to pull the image and make the bench. A user waits for both.</p>
-<p>The goal has three parts:</p>
+<h2>The problem</h2>
+<p>The image has one layer for each app, in a chain. Each layer sits on the layer before it. When frappe gets a new commit, BuildKit rebuilds the frappe layer and every app layer above it. The build server then pushes all of them again, and the app server pulls all of them again.</p>
+<figure>
+  <img src="before.png" alt="Today: frappe has a new commit, so the frappe, erpnext, hrms and crm layers are rebuilt and pushed to the registry, 2.4 GB at the median. The app server pulls them in 173 s.">
+  <figcaption>Today, when frappe gets a new commit.</figcaption>
+</figure>
 <ul>
-<li>Make warm builds fast, where most inputs did not change.</li>
-<li>Push fewer bytes from the build server to the registry.</li>
-<li>Pull fewer bytes from the registry to the app servers.</li>
+<li>In one day, the frappe layer missed the cache in 1,539 of 3,245 builds. 568 of these builds were done before on another build server. 525 were done before on the same server, but the cache was gone or the two builds ran at the same time.</li>
+<li>A build pushes a median of 2.4 GB, before compression. When the frappe layer changes, it alone is 2.8 GB.</li>
+<li>Only 23% of repeat builds of a group run on the server that built the group last time. Those builds take a median of 159 s. On another server they take 290 s.</li>
 </ul>
-<p>The image that runs must stay the same: the same apps in the same order, the same assets and the same Python env.</p>
 
-<h2 id="today">How a build works today</h2>
-<p>Press renders a Dockerfile from a template and sends it to one build server in an agent job. The agent on the build server clones the apps, makes the build context, runs BuildKit and pushes the image.</p>
+<h2>What fills the layers</h2>
+<p>Most of the bytes are not app code. They are the Python packages and the JS packages (<code>node_modules</code>). Both change rarely, but they are in the same layer as the code. So they move again with each new commit.</p>
+<div class="table"><table>
+<tr><th>Layer</th><th class="n">Code with .git</th><th class="n">node_modules</th><th class="n">Python packages</th></tr>
+<tr><td>frappe</td><td class="n">154 MB</td><td class="n">1,318 MB</td><td class="n">1,362 MB</td></tr>
+<tr><td>hrms</td><td class="n">46 MB</td><td class="n">1,071 MB</td><td class="n">few</td></tr>
+<tr><td>crm</td><td class="n">59 MB</td><td class="n">545 MB</td><td class="n">few</td></tr>
+<tr><td>erpnext</td><td class="n">217 MB</td><td class="n">34 MB</td><td class="n">few</td></tr>
+</table></div>
+<p class="muted">Measured on a laptop with the public apps at a recent commit. hrms has 3 frontends, and each has its own node_modules.</p>
+<p><code>node_modules</code> are needed only to build the assets. The site serves the built files, not <code>node_modules</code>. The Python packages are large because of a few of them: pyarrow, opencv, plutoprint, litellm and onnxruntime.</p>
 
-<div class="diagram" role="img" aria-label="Build flow today: Press renders the Dockerfile and picks a build server. The agent clones apps, makes a gzip tar of the context, runs docker buildx with the tar on stdin, and pushes the full image to the registry. The app server pulls the image on deploy." style="--diagram-width: 201px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 201 978" width="201" height="978" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-clusters"><g class="pele-cluster" data-id="bs"><rect x="8" y="246" width="184.95" height="488" fill="var(--_a)" fill-opacity="0.5" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-cluster-label" fill="var(--_m)" x="58.95" y="269.4" text-anchor="middle">Build server</text></g></g><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_P_S_0"><path d="M100.47,68L100.47,109"/><path class="pele-marker" d="M100.47,116L97.11,108L103.83,108Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_C_X_0"><path d="M100.47,363L100.47,404"/><path class="pele-marker" d="M100.47,411L97.11,403L103.83,403Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_X_B_0"><path d="M100.47,471L100.47,534"/><path class="pele-marker" d="M100.47,541L97.11,533L103.83,533Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_B_U_0"><path d="M100.47,601L100.47,642"/><path class="pele-marker" d="M100.47,649L97.11,641L103.83,641Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_S_C_0"><path d="M100.47,176L100.47,296"/><path class="pele-marker" d="M100.47,303L97.11,295L103.83,295Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_U_R_0"><path d="M100.47,694L100.47,775"/><path class="pele-marker" d="M100.47,782L97.11,774L103.83,774Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_R_A_0"><path d="M100.47,839.48L100.47,902.48"/><path class="pele-marker" d="M100.47,909.48L97.11,901.48L103.83,901.48Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="L_X_B_0"><rect x="83.8" y="493.5" width="33.34" height="18" rx="3" fill="var(--_bg)"/><text x="100.47" y="506.7" text-anchor="middle">stdin</text></g><g class="pele-edge-label" data-id="L_S_C_0"><rect x="71.79" y="198.5" width="57.37" height="18" rx="3" fill="var(--_bg)"/><text x="100.47" y="211.7" text-anchor="middle">agent job</text></g><g class="pele-edge-label" data-id="L_R_A_0"><rect x="67.46" y="861.98" width="66.02" height="18" rx="3" fill="var(--_bg)"/><text x="100.47" y="875.18" text-anchor="middle">docker pull</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="P" transform="translate(100.47,38)"><rect x="-71.29" y="-30" width="142.58" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Press</tspan><tspan x="0" y="13.9">render Dockerfile</tspan></text></g><g class="pele-node pele-shape-rect" data-id="S" transform="translate(100.47,146)"><rect x="-76.35" y="-30" width="152.7" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Scheduler</tspan><tspan x="0" y="13.9">pick server by load</tspan></text></g><g class="pele-node pele-shape-rect" data-id="C" transform="translate(100.47,333)"><rect x="-53.41" y="-30" width="106.81" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Clone apps</tspan><tspan x="0" y="13.9">depth 1</tspan></text></g><g class="pele-node pele-shape-rect" data-id="X" transform="translate(100.47,441)"><rect x="-58.27" y="-30" width="116.54" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Context</tspan><tspan x="0" y="13.9">copy + tar.gz</tspan></text></g><g class="pele-node pele-shape-rect" data-id="B" transform="translate(100.47,571)"><rect x="-72.47" y="-30" width="144.95" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">buildx build</tspan><tspan x="0" y="13.9">one layer per app</tspan></text></g><g class="pele-node pele-shape-rect" data-id="U" transform="translate(100.47,671.5)"><rect x="-56.13" y="-22.5" width="112.26" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">docker push</text></g><g class="pele-node pele-shape-cyl" data-id="R" transform="translate(100.47,810.74)"><path d="M-43.67,-22.5A43.67,6.24 0 0 1 43.67,-22.5V22.5A43.67,6.24 0 0 1 -43.67,22.5Z" fill="var(--_s)" stroke="var(--_b)"/><path d="M-43.67,-22.5A43.67,6.24 0 0 0 43.67,-22.5" fill="none" stroke="var(--_b)"/><text class="pele-label" x="0" y="8.02" text-anchor="middle">Registry</text></g><g class="pele-node pele-shape-rect" data-id="A" transform="translate(100.47,939.48)"><rect x="-51.85" y="-30" width="103.7" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">App server</tspan><tspan x="0" y="13.9">new bench</tspan></text></g></g></svg></div>
-
-<p>The Dockerfile has three parts:</p>
+<h2>The design</h2>
+<p>Three changes work together.</p>
 <ol>
-<li><b>Base layers:</b> apt packages, redis, Python, wkhtmltopdf, fonts, node, yarn, pip and bench.</li>
-<li><b>frappe:</b> <code>bench init</code> makes the Python env, installs frappe, installs its JS packages and builds its assets.</li>
-<li><b>One layer for each app</b>, in group order: <code>bench get-app</code> installs the app's Python package, its JS packages, and builds its assets. Groups with the app cache on use stored assets from an S3 store in place of the asset build.</li>
+<li><b>One layer for each part.</b> Each app gets a layer for its code and a layer for its assets. The Python packages get 2 to 4 layers. <code>node_modules</code> stay out of the image. Each layer is added with <code>COPY --link</code>, so it does not depend on the layers below it.</li>
+<li><b>The same input gives the same layer.</b> BuildKit sets all file times to one fixed value and pushes the image itself. Two builds of the same commit, on two servers, give the same layer digest. The registry and the app servers already have that layer, so it does not move.</li>
+<li><b>Assets come from archives.</b> The assets of each app are built once for each commit. The archive stays on the build server and in S3, and later builds use it.</li>
 </ol>
-<p>BuildKit caches each layer on the disk of the build server that made it. A layer is reused only if the same layer below it was reused too.</p>
+<figure>
+  <img src="after.png" alt="New design: frappe has a new commit. Only the frappe source and frappe assets layers are new; the assets come from an archive. About 200 MB, an estimate, goes to the registry. Base, Python packages, erpnext, hrms and crm are reused. The app server already has the rest.">
+  <figcaption>New design, when frappe gets a new commit. The push size is an estimate.</figcaption>
+</figure>
 
-<h2 id="measured">What we measured</h2>
-
-<h3>Time for one build</h3>
-<p>Averages of the steps of successful build jobs over 2 days, about 6,500 jobs.</p>
-<table>
-<tr><th>Step</th><th class="num">Average</th><th class="num">Max</th></tr>
-<tr><td>Clone repositories</td><td class="num">33 s</td><td class="num">4,415 s</td></tr>
-<tr><td>Validations</td><td class="num">11 s</td><td class="num">48 s</td></tr>
-<tr><td>Build image (apps 163 s, base 23 s, context and export about 50 s)</td><td class="num">237 s</td><td class="num">4,439 s</td></tr>
-<tr><td>Push image</td><td class="num">73 s</td><td class="num">592 s</td></tr>
-<tr><td>Pull and set up the bench on the app server</td><td class="num">173 s</td><td class="num">3,816 s</td></tr>
-</table>
-
-<h3>Cache hits</h3>
-<ul>
-<li>Base layers hit the cache in 91% of builds.</li>
-<li>App layers hit the cache in only 19% of builds.</li>
-<li>The frappe layer hits the cache in 53% of builds. When it misses, every app layer above it rebuilds too.</li>
-</ul>
-<p>We looked at the 1,539 frappe layer misses of one day. The key of a layer is the frappe commit, the dependency versions, the app cache flag and the CPU type.</p>
-<table>
-<tr><th>Why the frappe layer missed</th><th class="num">Misses</th></tr>
-<tr><td>The same key was built earlier on <b>another</b> build server</td><td class="num">568</td></tr>
-<tr><td>The same key was built earlier on the <b>same</b> server: the cache was removed, or the two builds ran at the same time</td><td class="num">525</td></tr>
-<tr><td>A new key (a new frappe commit or new versions)</td><td class="num">about 428</td></tr>
-<tr><td>Other</td><td class="num">18</td></tr>
-</table>
-<p>So about 70% of these misses were for work that was already done somewhere.</p>
-
-<h3>Same server or another server</h3>
-<p>Over 2 days, only 23% of repeat builds of a group ran on the same server as the group's previous build (992 of 4,397). Those builds took a median of 159 s. Repeat builds on another server took a median of 290 s. This is a correlation, not a controlled test, but the gap is large.</p>
-
-<h3>Bytes pushed</h3>
-<p>We read the push output of 149 random builds from one day. Sizes are before compression.</p>
-<table>
-<tr><th>Metric</th><th class="num">Value</th></tr>
-<tr><td>Pushed in one build</td><td class="num">median 2.4 GB, mean 3.4 GB, p90 7.1 GB</td></tr>
-<tr><td>Layers uploaded / already in the repository / mounted from another repository</td><td class="num">2,355 / 1,653 / 1,715</td></tr>
-<tr><td>frappe layer, when uploaded (76 of 149 builds)</td><td class="num">median 2.8 GB</td></tr>
-<tr><td>erpnext / hrms / crm layer, when uploaded</td><td class="num">876 / 642 / 577 MB</td></tr>
-<tr><td>Pushed in one day (estimate: mean times 2,750 builds)</td><td class="num">about 9 TB</td></tr>
-</table>
-<p>The registry already reuses a layer that exists in another repository. The problem is not the registry. The problem is that each build makes many new layers.</p>
-
-<h3>What fills the big layers</h3>
-<p>We installed the public apps on a laptop at a recent commit and measured each part.</p>
-<div class="diagram" role="img" aria-label="Contents of the frappe layer, measured locally: Python env 1,362 MB, node_modules 1,318 MB, source with git 154 MB." style="--diagram-width: 424px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-pie" viewBox="0 0 424 293" width="424" height="293" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_tw:var(--pele-title-weight,bold);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="pie"><text class="pele-title" font-weight="var(--_tw)" text-anchor="middle" xml:space="preserve"><tspan x="212" y="23.4">frappe layer, MB</tspan></text><g class="pele-slices" transform="translate(128,165)" stroke="var(--_bg)" stroke-width="1" stroke-linejoin="round"><path class="pele-slice" data-id="Python env" d="M0,0L0,-120A120,120 0 0 1 14.6,119.11Z" fill="var(--pele-series-1,#4c78a8)"/><path class="pele-slice" data-id="node_modules" d="M0,0L14.6,119.11A120,120 0 0 1 -40.18,-113.07Z" fill="var(--pele-series-2,#f58518)"/><path class="pele-slice" data-id="Source with .git" d="M0,0L-40.18,-113.07A120,120 0 0 1 0,-120Z" fill="var(--pele-series-3,#54a24b)"/></g><g class="pele-slice-labels" transform="translate(128,165)" font-size="12" text-anchor="middle" fill="var(--_bg)"><text x="89.83" y="-1.28">48%</text><text x="-87.6" y="24.87">47%</text><text x="-15.29" y="-84.49">5%</text></g><g class="pele-legend" font-size="12"><g class="pele-legend-item" data-id="Python env"><rect x="280" y="133" width="12" height="12" rx="2" fill="var(--pele-series-1,#4c78a8)"/><text x="348.37" y="143.2" text-anchor="middle">Python env [1362]</text></g><g class="pele-legend-item" data-id="node_modules"><rect x="280" y="159" width="12" height="12" rx="2" fill="var(--pele-series-2,#f58518)"/><text x="357.7" y="169.2" text-anchor="middle">node_modules [1318]</text></g><g class="pele-legend-item" data-id="Source with .git"><rect x="280" y="185" width="12" height="12" rx="2" fill="var(--pele-series-3,#54a24b)"/><text x="356.03" y="195.2" text-anchor="middle">Source with .git [154]</text></g></g></svg></div>
-<table>
-<tr><th>App</th><th class="num">Source with .git</th><th class="num">node_modules</th><th>Where the node_modules are</th></tr>
-<tr><td>frappe</td><td class="num">154 MB</td><td class="num">1,318 MB</td><td>root 399, studio/frontend 443, flow 476</td></tr>
-<tr><td>hrms</td><td class="num">46 MB</td><td class="num">1,071 MB</td><td>frontend 519, islands 369, roster 183</td></tr>
-<tr><td>crm</td><td class="num">59 MB</td><td class="num">545 MB</td><td>frontend 524, root 21</td></tr>
-<tr><td>erpnext</td><td class="num">217 MB</td><td class="num">34 MB</td><td>root</td></tr>
-</table>
-<p>The largest Python packages in the frappe env are pyarrow (152 MB), plutoprint (145 MB), opencv (172 MB), litellm (90 MB) and onnxruntime (73 MB).</p>
-
-<h3>Where the build time goes inside one app step</h3>
-<p>One uncached frappe step took 154 s. yarn install took 26 s, the esbuild bundle took 10 s, and the JS installs and vite builds of the sub-apps (studio, flow and others) took most of the rest. The Python install is a small part, because bench uses uv by default since bench 5.28.</p>
-
-<h2 id="causes">Four root causes</h2>
+<h3>One deploy, step by step</h3>
+<p>A user deploys a group with frappe, erpnext and hrms. Only hrms has a new commit.</p>
 <ol>
-<li><b>The layer chain.</b> Each app layer sits on the layer of the app before it. A change in frappe or in one app rebuilds every app after it, and uploads all of them again.</li>
-<li><b>Each layer mixes fast and slow inputs.</b> The app source changes on each deploy. Its node_modules and Python packages change rarely, but they are in the same layer, so they are uploaded and downloaded again with each source change. node_modules are about half of the frappe layer and most of each frontend app layer.</li>
-<li><b>The cache is local to one server.</b> The scheduler picks the least loaded server, not the server that has the cache. The cache cleanup removes the cache when the disk is full.</li>
-<li><b>The asset store is almost empty.</b> It skips frappe. Only public groups can upload, and they ran 4 builds in one day. Only 22% of builds read it.</li>
+<li>Press asks the scheduler for a build server. The scheduler picks the server that built this group last time, so its cache is warm.</li>
+<li>The agent looks for the archive <code>hrms-&lt;commit&gt;</code>. The local disk does not have it. S3 has it, so the agent copies it to the local disk.</li>
+<li>BuildKit reuses the base, the Python layers, frappe and erpnext. It makes the hrms code layer. The hrms lockfiles did not change, so the stage that installs its JS packages is reused. The hrms assets come from the archive.</li>
+<li>BuildKit pushes the new layers: hrms code, hrms assets, and one small layer with <code>apps.txt</code> and <code>assets.json</code>.</li>
+<li>The app server pulls only these layers. It already has the others from the earlier bench.</li>
 </ol>
 
-<h2 id="ideas">Idea board</h2>
-<p>Each idea has a goal, the expected gain and a verdict. "Measured" means a number from the data above. "Estimate" means a guess that phase 0 must check.</p>
-<table>
-<tr><th>Idea</th><th>Goal</th><th>Gain</th><th>Cost</th><th>Verdict</th></tr>
-<tr><td>Generated multi-stage Dockerfile: one stage for each app, composed with <code>COPY --link</code></td><td>build, push, pull</td><td>Ends the layer chain (cause 1)</td><td>High</td><td><span class="tag keep">keep, core</span></td></tr>
-<tr><td>Take node_modules out of the final image</td><td>push, pull</td><td>About half of the frappe layer and most of each frontend app layer (measured)</td><td>Medium</td><td><span class="tag keep">keep</span></td></tr>
-<tr><td>JS installs keyed on the lockfile only</td><td>build</td><td>yarn install is 10 to 26 s per app (measured), skipped when the lockfile is the same</td><td>Low</td><td><span class="tag keep">keep</span></td></tr>
-<tr><td>Asset archives for each app commit: local, then S3, then the app's CI release, then build</td><td>build</td><td>Asset builds are most of the app step time</td><td>Medium</td><td><span class="tag keep">keep</span></td></tr>
-<tr><td>Cache-aware scheduling: send a group to the server that has its cache</td><td>build</td><td>Median 159 s against 290 s (measured correlation)</td><td>Low</td><td><span class="tag keep">keep, first</span></td></tr>
-<tr><td>BuildKit pushes the image itself, with zstd and reproducible timestamps</td><td>push, pull</td><td>Same input gives the same layer digest on each server, so it moves once</td><td>Low</td><td><span class="tag keep">keep</span></td></tr>
-<tr><td>Global Python lock with <code>uv pip compile</code> before the build</td><td>enabler</td><td>Small for speed. Lets app stages share one env without conflicts</td><td>Medium</td><td><span class="tag keep">keep</span></td></tr>
-<tr><td>Python env in 2 to 4 grouped layers, keyed on parts of the lock</td><td>push, pull</td><td>A change in one dependency moves one group, not 1.4 GB</td><td>Medium</td><td><span class="tag keep">keep, size by phase 0</span></td></tr>
-<tr><td>One layer for each Python package</td><td>push, pull</td><td>Same as grouped layers</td><td>High</td><td><span class="tag drop">drop</span> Docker refuses images with more than about 125 layers</td></tr>
-<tr><td>Separate one APT stage</td><td>build</td><td>Base is already 91% cached, 23 s</td><td>Low</td><td><span class="tag">keep as it is</span></td></tr>
-<tr><td>apt-cacher-ng on each build server</td><td>build</td><td>Part of 23 s</td><td>Medium, one more service</td><td><span class="tag drop">later</span></td></tr>
-<tr><td>Git sources in BuildKit by commit (<code>ADD repo.git#commit</code>)</td><td>build</td><td>Removes clone, copy and tar of app code (33 s clone, part of 50 s context)</td><td>Medium, private repos need a build secret</td><td><span class="tag keep">keep, later phase</span></td></tr>
-<tr><td>Registry cache import from the group's previous image</td><td>build</td><td>Reuse on another server without a rebuild</td><td>Low</td><td><span class="tag keep">keep, only for big stages</span></td></tr>
-<tr><td>Full <code>mode=max</code> cache export on each build</td><td>build</td><td>Reuse of all intermediate stages</td><td>High network use</td><td><span class="tag drop">drop</span> moves more bytes, not fewer</td></tr>
-<tr><td>Shared NFS for BuildKit state, or one central builder</td><td>build</td><td>One cache</td><td>Single point of failure, slow file system</td><td><span class="tag drop">drop</span></td></tr>
-<tr><td>Replace <code>bench get-app</code> with our own steps</td><td>build</td><td>Each step becomes a cacheable stage</td><td>Medium</td><td><span class="tag keep">keep</span> do not fork bench, write the 4 steps in the generator</td></tr>
-<tr><td>pnpm in place of yarn</td><td>build</td><td>Shared package store across apps</td><td>High, app compatibility</td><td><span class="tag drop">later</span></td></tr>
-</table>
-
-<h2 id="layers">Layer layout</h2>
-<p>A byte moves only when its layer digest is new. So the design has two rules:</p>
+<h3>Rules</h3>
 <ul>
-<li>Each layer depends only on its own inputs. <code>COPY --link</code> makes a layer that does not depend on the layers below it.</li>
-<li>The same input gives the same digest on every server. BuildKit can set all file times to one fixed value (<code>rewrite-timestamp</code> with <code>SOURCE_DATE_EPOCH</code>), so two builds of the same input give the same bytes.</li>
+<li>Each layer depends only on its own inputs.</li>
+<li>A part that changes rarely never shares a layer with code that changes often.</li>
+<li><code>apps.txt</code> keeps the group order, because hooks follow that order.</li>
+<li><code>required_apps</code> only decides which other app sources an asset build can see. It does not change the order of the apps.</li>
+<li>The image has about 20 to 30 layers. Docker refuses an image with more than about 125 layers, so one layer for each Python package is not possible.</li>
+<li>The final image keeps the production JS packages of frappe, because the realtime server runs on node.</li>
 </ul>
 
-<div class="diagram" role="img" aria-label="Target build graph. Shared stages: base, then the Python env from the lock, then frappe. For each app, a JS dependency stage keyed on the lockfile feeds an app stage that starts from frappe and makes the app source and assets. The final image copies each app with COPY --link, plus one combined page-island stage." style="--diagram-width: 1190px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 1190 378" width="1190" height="378" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-clusters"><g class="pele-cluster" data-id="perapp"><rect x="604.42" y="8" width="399.6" height="262" fill="var(--_a)" fill-opacity="0.5" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-cluster-label" fill="var(--_m)" x="693.51" y="31.4" text-anchor="middle">For each app, in parallel</text></g><g class="pele-cluster" data-id="shared"><rect x="8" y="37" width="548.42" height="117" fill="var(--_a)" fill-opacity="0.5" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-cluster-label" fill="var(--_m)" x="67.14" y="60.4" text-anchor="middle">Shared stages</text></g></g><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_base_env_0"><path d="M173.75,104L214.75,104"/><path class="pele-marker" d="M221.75,104L213.75,107.36L213.75,100.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_env_fr_0"><path d="M333.99,104L374.99,104"/><path class="pele-marker" d="M381.99,104L373.99,107.36L373.99,100.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_d1_a1_0"><path d="M781.59,104C799.09,104 799.09,83 816.59,83L822.59,83"/><path class="pele-marker" d="M829.59,83L821.59,86.36L821.59,79.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_d2_a2_0"><path d="M781.59,220C799.09,220 799.09,199 816.59,199L822.59,199"/><path class="pele-marker" d="M829.59,199L821.59,202.36L821.59,195.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_fr_a1_0"><path d="M516.42,96L556.42,96C580.42,96 580.42,46 604.42,46L781.59,46C799.09,46 799.09,67 816.59,67L822.59,67"/><path class="pele-marker" d="M829.59,67L821.59,70.36L821.59,63.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_fr_a2_0"><path d="M516.42,112L556.42,112C580.42,112 580.42,162 604.42,162L781.59,162C799.09,162 799.09,183 816.59,183L822.59,183"/><path class="pele-marker" d="M829.59,183L821.59,186.36L821.59,179.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_a1_fin_0"><path d="M964.02,75L1004.02,75C1028.82,75 1044.02,104.64 1044.02,153C1044.02,201.36 1050.01,231 1059.77,231L1065.02,231"/><path class="pele-marker" d="M1072.02,231L1064.02,234.36L1064.02,227.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_a2_fin_0"><path d="M964.02,191L1004.02,191C1031.52,191 1031.52,247 1059.02,247L1065.02,247"/><path class="pele-marker" d="M1072.02,247L1064.02,250.36L1064.02,243.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_pi_fin_0"><path d="M868.7,340C963.86,340 963.86,263 1059.02,263L1065.02,263"/><path class="pele-marker" d="M1072.02,263L1064.02,266.36L1064.02,259.64Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="base" transform="translate(100.87,104)"><rect x="-72.87" y="-30" width="145.75" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">base</tspan><tspan x="0" y="13.9">apt, Python, node</tspan></text></g><g class="pele-node pele-shape-rect" data-id="env" transform="translate(277.87,104)"><rect x="-56.12" y="-30" width="112.24" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Python env</tspan><tspan x="0" y="13.9">uv sync lock</tspan></text></g><g class="pele-node pele-shape-rect" data-id="fr" transform="translate(449.21,104)"><rect x="-67.22" y="-30" width="134.43" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">frappe</tspan><tspan x="0" y="13.9">source + assets</tspan></text></g><g class="pele-node pele-shape-rect" data-id="d1" transform="translate(713.01,104)"><rect x="-68.58" y="-30" width="137.16" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">erpnext JS deps</tspan><tspan x="0" y="13.9">lockfile key</tspan></text></g><g class="pele-node pele-shape-rect new" data-id="a1" transform="translate(896.81,75)"><rect x="-67.22" y="-30" width="134.43" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r);stroke-width:1px;"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">erpnext</tspan><tspan x="0" y="13.9">source + assets</tspan></text></g><g class="pele-node pele-shape-rect" data-id="d2" transform="translate(720.8,220)"><rect x="-60.79" y="-30" width="121.58" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">hrms JS deps</tspan><tspan x="0" y="13.9">lockfile key</tspan></text></g><g class="pele-node pele-shape-rect new" data-id="a2" transform="translate(896.81,191)"><rect x="-67.22" y="-30" width="134.43" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r);stroke-width:1px;"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">hrms</tspan><tspan x="0" y="13.9">source + assets</tspan></text></g><g class="pele-node pele-shape-rect new" data-id="fin" transform="translate(1126.97,247)"><rect x="-54.95" y="-30" width="109.89" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r);stroke-width:1px;"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">final image</tspan><tspan x="0" y="13.9">COPY --link</tspan></text></g><g class="pele-node pele-shape-rect" data-id="pi" transform="translate(804.22,340)"><rect x="-64.47" y="-30" width="128.95" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">page islands</tspan><tspan x="0" y="13.9">all apps' pages</tspan></text></g></g></svg></div>
-
-<table>
-<tr><th>Layer in the final image</th><th>Key</th><th>Changes</th></tr>
-<tr><td>Base: apt, Python, node runtime, redis, fonts, chromium</td><td>Template version</td><td>Rarely</td></tr>
-<tr><td>Python deps, in 2 to 4 groups</td><td>Hash of that part of the lock</td><td>Rarely</td></tr>
-<tr><td>frappe realtime deps (production node packages for socket.io only)</td><td>frappe package.json and yarn.lock</td><td>Rarely</td></tr>
-<tr><td>Source, one layer for each app</td><td>App commit</td><td>When the app changes</td></tr>
-<tr><td>Assets, one layer for each app</td><td>App commit and frappe major version</td><td>When the app changes</td></tr>
-<tr><td>Page islands (one combined build)</td><td>Hash of the page inputs of all apps</td><td>When a page changes</td></tr>
-<tr><td>apps.txt, merged assets.json, config, editable install links</td><td>Group</td><td>Each build, a few KB</td></tr>
-</table>
-<p>This gives about 20 to 30 layers, far below the limit.</p>
-<p><b>Example.</b> A new frappe commit today uploads the 2.8 GB frappe layer and every app layer above it. With this layout it uploads the frappe source and the frappe assets, and maybe the page islands. That is about 200 MB. This number is an estimate. The erpnext and hrms layers keep their digests, so the registry and the app servers already have them.</p>
-<p><b>Order of apps.</b> <code>apps.txt</code> must keep the group order, because hook precedence follows it. The <code>required_apps</code> graph only decides which other app sources an app stage can see while it builds its assets.</p>
-
-<h2 id="node">node_modules out of the image</h2>
-<p>node_modules are build inputs. The built assets in <code>public/dist</code> and the SPA output folders are what the site serves. We found no frappe Python, HTML or JSON file that serves a file from node_modules at runtime.</p>
-<p>Three things still need care:</p>
-<ul>
-<li><b>Realtime.</b> frappe's socket.io server runs on node and needs some of frappe's packages. Keep a production-only install of frappe's root packages.</li>
-<li><b>Patch builds.</b> A patch build changes an app inside a running container and runs <code>bench build</code> there. Without node_modules it must use the asset archive for the new commit.</li>
-<li><b>Other apps.</b> An app can use node at runtime. We did not check all apps. Phase 0 must scan the common apps.</li>
-</ul>
-<p>The JS dependency stages stay in the local BuildKit cache, so a later build with the same lockfile does not install again.</p>
-
-<h2 id="python">Python env: grouped layers</h2>
-<p>One layer for each Python package does not work. The frappe env alone has 438 entries in site-packages, and Docker refuses images with more than about 125 layers. Each layer also costs one request on push and one extract step on pull.</p>
-<p>The useful part of the idea is size: when one package changes, only its bytes should move. Grouped layers get most of that:</p>
+<h2>Asset archives</h2>
+<p><a href="https://github.com/frappe/pilot/blob/develop/docs/prebuilt-assets.md">Pilot</a> already builds app assets as one archive for each commit. The archive is <code>&lt;app&gt;-&lt;commit&gt;.tar.gz</code>, with a <code>.sha256</code> file. A <code>manifest.json</code> in it lists the paths in the archive and the app's entries of <code>assets.json</code>. We use the same format.</p>
+<p>The agent finds the archive of each app before BuildKit starts, so the build itself needs no network.</p>
 <ol>
-<li>frappe's dependencies. Almost every group shares them.</li>
-<li>Large native packages, such as pyarrow, opencv and onnxruntime. They are big and change rarely.</li>
-<li>The extra dependencies of the group's other apps.</li>
+<li>Look on the local disk of the build server.</li>
+<li>Look in S3. On a hit, copy it to the local disk.</li>
+<li>Look in the app's GitHub release, where pilot's CI publishes it. Check the checksum, then copy it to S3 and to the local disk.</li>
+<li>If none has it, the app's build stage makes the assets. The build exports the archive, and the agent puts it in S3 and on the local disk.</li>
 </ol>
-<p>Each app is then installed with <code>uv pip install --no-deps -e</code>. That writes only a few small files to site-packages, so it goes in the small last layer.</p>
-<p>With a warm uv cache, a full install from a lock takes a few seconds, because uv only copies files. This is an estimate. Phase 0 measures it.</p>
+<p>The asset store today skips frappe, and only public groups can upload. Public groups ran 4 builds in one day, so the store stays almost empty. With one stage for each app, the other apps of a group cannot change what one app's stage builds. So any build can upload, if all inputs of that stage are public code on the standard base. An archive with other inputs gets the app source in its name, and only that source uses it.</p>
 
-<h2 id="assets">Asset archives</h2>
-<p>Asset builds are the slowest part of an app step. The same app commit gives the same assets in every group, so each archive should be built once and reused everywhere.</p>
-
-<h3>Archive format</h3>
-<p>Pilot (the self-hosted bench manager) already has a good format. Each archive is <code>&lt;app&gt;-&lt;commit&gt;.tar.gz</code> with a <code>.sha256</code> file. Its <code>manifest.json</code> holds the app name, the commit, the paths in the archive, and the app's entries of <code>assets.json</code> and <code>assets-rtl.json</code>. The paths are <code>&lt;app&gt;/public/dist</code>, each SPA output folder and HTML file from <code>[tool.bench.assets]</code> in pyproject.toml, Studio app builds, and files the build writes that git ignores.</p>
-<p>The Press store today is weaker. It packs the files that are newer than a marker file, and it rebuilds <code>assets.json</code> by scanning file names. That scan misses keys that file names do not show, such as islands.</p>
-
-<h3>Lookup order</h3>
-<p>The agent finds each app's archive before BuildKit starts, so the build itself needs no network.</p>
-<div class="diagram" role="img" aria-label="Asset lookup for each app: check the local cache on the build server, then the S3 store, then the app's CI release. If none has it, the app stage builds the assets, and the build exports the archive to S3 and the local cache." style="--diagram-width: 585px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 585 699" width="585" height="699" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_q_use_0"><path d="M210.66,117.77C210.66,158.44 23.34,158.44 23.34,199.1L23.34,582.56C23.34,600.06 109.13,600.06 109.13,617.56L109.13,623.56"/><path class="pele-marker" d="M109.13,630.56L105.77,622.56L112.49,622.56Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_q_s3_0"><path d="M283.68,94.79L283.68,192.1"/><path class="pele-marker" d="M283.68,199.1L280.32,191.1L287.04,191.1Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_s3_keep1_0"><path d="M275.68,280.69C275.68,293.44 125.13,293.44 125.13,306.19L125.13,382.13"/><path class="pele-marker" d="M125.13,389.13L121.77,381.13L128.49,381.13Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_keep1_use_0"><path d="M125.13,434.13L125.13,623.56"/><path class="pele-marker" d="M125.13,630.56L121.77,622.56L128.49,622.56Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_s3_gh_0"><path d="M291.68,280.69C291.68,293.44 377.66,293.44 377.66,306.19L377.66,348.69"/><path class="pele-marker" d="M377.66,355.69L374.3,347.69L381.02,347.69Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_gh_keep2_0"><path d="M363.96,459C363.96,473.53 270.41,473.53 270.41,488.06L270.41,530.56"/><path class="pele-marker" d="M270.41,537.56L267.05,529.56L273.77,529.56Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_keep2_use_0"><path d="M270.41,582.56C270.41,600.06 141.13,600.06 141.13,617.56L141.13,623.56"/><path class="pele-marker" d="M141.13,630.56L137.77,622.56L144.49,622.56Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_gh_build_0"><path d="M391.36,459C391.36,473.53 484.92,473.53 484.92,488.06L484.92,530.56"/><path class="pele-marker" d="M484.92,537.56L481.56,529.56L488.28,529.56Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_build_exp_0"><path d="M484.92,582.56L484.92,623.56"/><path class="pele-marker" d="M484.92,630.56L481.56,622.56L488.28,622.56Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="L_q_use_0"><rect x="10" y="402.63" width="26.67" height="18" rx="3" fill="var(--_bg)"/><text x="23.34" y="415.83" text-anchor="middle">yes</text></g><g class="pele-edge-label" data-id="L_q_s3_0"><rect x="273.01" y="151.6" width="21.34" height="18" rx="3" fill="var(--_bg)"/><text x="283.68" y="164.8" text-anchor="middle">no</text></g><g class="pele-edge-label" data-id="L_s3_keep1_0"><rect x="111.8" y="308.19" width="26.67" height="18" rx="3" fill="var(--_bg)"/><text x="125.13" y="321.39" text-anchor="middle">yes</text></g><g class="pele-edge-label" data-id="L_s3_gh_0"><rect x="366.99" y="308.19" width="21.34" height="18" rx="3" fill="var(--_bg)"/><text x="377.66" y="321.39" text-anchor="middle">no</text></g><g class="pele-edge-label" data-id="L_gh_keep2_0"><rect x="226.05" y="490.06" width="88.71" height="18" rx="3" fill="var(--_bg)"/><text x="270.41" y="503.26" text-anchor="middle">yes, sha256 ok</text></g><g class="pele-edge-label" data-id="L_gh_build_0"><rect x="474.25" y="490.06" width="21.34" height="18" rx="3" fill="var(--_bg)"/><text x="484.92" y="503.26" text-anchor="middle">no</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-diam" data-id="q" transform="translate(228.79,68.55)"><polygon points="0,-60.55 96.88,0 0,60.55 -96.88,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Local cache</tspan><tspan x="0" y="13.9">has app-commit?</tspan></text></g><g class="pele-node pele-shape-rect" data-id="use" transform="translate(125.13,660.56)"><rect x="-60.41" y="-30" width="120.81" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Put archive in</tspan><tspan x="0" y="13.9">build context</tspan></text></g><g class="pele-node pele-shape-diam" data-id="s3" transform="translate(283.68,242.4)"><polygon points="0,-43.29 69.27,0 0,43.29 -69.27,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">S3 store</tspan><tspan x="0" y="13.9">has it?</tspan></text></g><g class="pele-node pele-shape-rect" data-id="keep1" transform="translate(125.13,411.63)"><rect x="-58.46" y="-22.5" width="116.92" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Copy to local</text></g><g class="pele-node pele-shape-diam" data-id="gh" transform="translate(377.66,411.63)"><polygon points="0,-55.94 89.5,0 0,55.94 -89.5,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">App CI release</tspan><tspan x="0" y="13.9">has it?</tspan></text></g><g class="pele-node pele-shape-rect" data-id="keep2" transform="translate(270.41,560.06)"><rect x="-82.59" y="-22.5" width="165.18" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Copy to S3 and local</text></g><g class="pele-node pele-shape-rect" data-id="build" transform="translate(484.92,560.06)"><rect x="-91.93" y="-22.5" width="183.85" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">App stage builds assets</text></g><g class="pele-node pele-shape-rect" data-id="exp" transform="translate(484.92,660.56)"><rect x="-64.31" y="-30" width="128.61" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Export archive</tspan><tspan x="0" y="13.9">to S3 and local</tspan></text></g></g></svg></div>
-
-<h3>Trust</h3>
-<p>Today only public groups upload, because a private group's other apps or custom packages could change what gets built for a shared app. With one stage for each app, the other apps of the group cannot reach that stage. So the rule can be:</p>
+<h3>Islands</h3>
+<p>An island is a small Vue bundle that frappe shows inside a desk page.</p>
 <ul>
-<li>A <b>shared name</b> (<code>&lt;app&gt;-&lt;commit&gt;</code>) only for archives from the app's own CI, or from an app stage whose inputs are all public sources on the standard base, with no custom packages, environment variables or install scripts.</li>
-<li>Any other archive gets the app source in its name, so only that source uses it.</li>
+<li>The islands of frappe itself, such as charts, go in the frappe archive.</li>
+<li>On version-16, one build makes the page islands of all apps together, so they share one vue file. This build gets its own stage. Its key is the page files of all apps in the group. It runs only when an app other than frappe has pages.</li>
+<li>When <a href="https://github.com/frappe/frappe/pull/49270">frappe#49270</a> reaches the release branches, each app builds its own page islands. Then they go in the app archive, and the shared stage goes away.</li>
 </ul>
-<p>Then every build can fill the store safely, not only public groups.</p>
 
-<h2 id="islands">Islands</h2>
-<p>An <b>island</b> is a small Vue bundle that frappe mounts inside a desk page. There are three kinds, and each needs a different home.</p>
-<table>
-<tr><th>Kind</th><th>Built by</th><th>Where it goes</th></tr>
-<tr><td>Framework islands, such as charts</td><td><code>build-framework.js</code> in frappe</td><td>The frappe archive</td></tr>
-<tr><td>Page islands of all apps (version-16 today)</td><td>One combined <code>build-pages.js</code> for every page on the bench, so all pages share one vue chunk</td><td>Its own stage, keyed on the page inputs of all apps. Also stored in S3</td></tr>
-<tr><td>Studio app builds</td><td>frappe's Studio build in Python</td><td>The app archive</td></tr>
-</table>
-<p>The combined page-island stage runs only when an app other than frappe has pages. If no other app has pages, the page islands in frappe's archive are correct as they are. Pilot already has this logic.</p>
-<p>A frappe change (frappe/frappe#49270) makes each app build its own page islands. When it reaches the release branches, each app archive carries its own page islands and the combined stage goes away.</p>
-
-<h2 id="cache">Cache across build servers</h2>
-<p>The cheapest byte is the one that does not move. So the order is: keep the cache local, make misses cheap with small artifacts, and use the network for large layers only when nothing else works.</p>
-
-<h3>1. Cache-aware scheduling</h3>
-<p><b>Rendezvous hashing</b> gives each group a fixed order of build servers. For each server, hash the group name with the server name, and sort the servers by the result. The scheduler takes the first server in that order that has room by the current load check. If none has room, it takes the least loaded server, as it does today.</p>
-<div class="diagram" role="img" aria-label="Cache-aware scheduling: rank servers by a hash of group and server name, take the first with room, else take the least loaded server as today." style="--diagram-width: 795px"><svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 795 176" width="795" height="176" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,monospace);font:14px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_b_h_0"><path d="M145.16,88L186.16,88"/><path class="pele-marker" d="M193.16,88L185.16,91.36L185.16,84.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_h_r_0"><path d="M344.72,88L385.72,88"/><path class="pele-marker" d="M392.72,88L384.72,91.36L384.72,84.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_r_s1_0"><path d="M536.32,80C552.97,80 552.97,38 569.62,38L620.79,38"/><path class="pele-marker" d="M627.79,38L619.79,41.36L619.79,34.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_r_s2_0"><path d="M536.32,96C552.97,96 552.97,138 569.62,138L620.79,138"/><path class="pele-marker" d="M627.79,138L619.79,141.36L619.79,134.64Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="12"><g class="pele-edge-label" data-id="L_r_s1_0"><rect x="571.62" y="29" width="26.67" height="18" rx="3" fill="var(--_bg)"/><text x="584.96" y="42.2" text-anchor="middle">yes</text></g><g class="pele-edge-label" data-id="L_r_s2_0"><rect x="574.28" y="129" width="21.34" height="18" rx="3" fill="var(--_bg)"/><text x="584.96" y="142.2" text-anchor="middle">no</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="b" transform="translate(76.58,88)"><rect x="-68.58" y="-22.5" width="137.16" height="45" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="4.9" text-anchor="middle">Build of group G</text></g><g class="pele-node pele-shape-rect" data-id="h" transform="translate(268.94,88)"><rect x="-75.78" y="-30" width="151.56" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Rank servers by</tspan><tspan x="0" y="13.9">hash of G + server</tspan></text></g><g class="pele-node pele-shape-diam" data-id="r" transform="translate(470.92,88)"><polygon points="0,-48.87 78.2,0 0,48.88 -78.2,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">First server</tspan><tspan x="0" y="13.9">with room?</tspan></text></g><g class="pele-node pele-shape-rect" data-id="s1" transform="translate(683.52,38)"><rect x="-55.73" y="-30" width="111.46" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Build there</tspan><tspan x="0" y="13.9">warm cache</tspan></text></g><g class="pele-node pele-shape-rect" data-id="s2" transform="translate(707.27,138)"><rect x="-79.47" y="-30" width="158.95" height="60" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.1">Least loaded server</tspan><tspan x="0" y="13.9">as today</tspan></text></g></g></svg></div>
+<h2>Cache across build servers</h2>
+<p>The cheapest byte is the one that does not move. So the build should go to the server that already has the cache.</p>
+<figure>
+  <img src="sched.png" alt="Cache-aware scheduling: the scheduler ranks the build servers for each group by a hash. Groups A and C go to server 1, which has their cache. Group B goes to server 2.">
+  <figcaption>Each group goes to the server that has its cache.</figcaption>
+</figure>
+<p>For each build, the scheduler hashes the group name with the name of each server, and sorts the servers by the result. This is <a href="https://en.wikipedia.org/wiki/Rendezvous_hashing">rendezvous hashing</a>. It takes the first server in that order that has room. If none has room, it takes the least loaded server, as it does today.</p>
 <ul>
 <li>Groups spread evenly over the servers, so the load stays balanced.</li>
-<li>When one server stops or is cleaned, only its groups move. The order of the others does not change.</li>
-<li>The hash uses the group, not the frappe commit. A popular frappe commit is in thousands of groups. A hash on it would send all of them to one server.</li>
-<li>Shared layers, such as the frappe base for a new commit, get built once on each server. That is a handful of builds for each commit, against hundreds of misses today.</li>
+<li>When one server stops, only its groups move. The order of the other groups does not change.</li>
+<li>The hash uses the group, not the frappe commit. One frappe commit is in thousands of groups, and a hash on it would send them all to one server.</li>
 </ul>
+<p>A miss on another server is cheap, because asset archives and the uv and yarn caches are local. We do not plan a shared disk for the BuildKit cache, one central build server, or a full cache export on each build. Each of these moves more bytes, or adds a single point of failure.</p>
 
-<h3>2. Make misses cheap</h3>
-<p>Asset archives come from the local disk or S3. They are small compared to layers. The uv and yarn caches stay on the local disk. With node_modules out of the image, a JS dependency miss is a local install from the yarn cache.</p>
+<h2>The cost and the risks</h2>
+<h3>A Python lock for all apps can fail</h3>
+<p>Today the apps install one after another. When two apps need different versions of a package, the last app wins, and nothing fails. A lock for all apps turns that into a build failure for a group that deploys today. When the lock fails, the build installs the apps one after another, as today, and logs the conflict.</p>
+<h3>An asset build can need more than its app</h3>
+<p>The asset build uses frappe's build tools, and a frontend can import from the apps it requires. The archive key is the app commit and the frappe major version, as pilot and the Press store use today. Before any group uses the new Dockerfile, a test build makes both images and compares their files.</p>
+<h3>Some code can need node_modules at runtime</h3>
+<p>We found no frappe file that serves from <code>node_modules</code>. A patch build runs <code>bench build</code> in the container, so it must use the archive of the new commit. We must still check the other common apps.</p>
 
-<h3>3. Registry cache, only for big stages</h3>
-<p>BuildKit can read cache from the group's previous image in the registry (inline cache). This needs no extra push. We plan to use it only for the big stages that change rarely, such as the Python env groups. We must check that BuildKit does not download a layer that only goes to the export of the same registry.</p>
+<h2>Changes</h2>
+<div class="table"><table>
+<tr><th>Part</th><th>Today</th><th>New</th></tr>
+<tr><td>Scheduler</td><td>The least loaded server</td><td>The group's server by hash, else the least loaded</td></tr>
+<tr><td>Asset store</td><td>Skips frappe. Only public groups upload. Finds files by time</td><td>Includes frappe. Trusted builds upload. Pilot format with a manifest</td></tr>
+<tr><td>Dockerfile</td><td>One layer for each app, in a chain</td><td>One stage for each app, added with <code>COPY --link</code></td></tr>
+<tr><td>Python packages</td><td>In the frappe layer and each app layer</td><td>2 to 4 layers, each keyed on a part of one lock</td></tr>
+<tr><td><code>node_modules</code></td><td>In the image</td><td>Only in build stages. frappe keeps its production packages</td></tr>
+<tr><td>Push</td><td>dockerd loads the image, then the SDK pushes it with gzip</td><td>BuildKit pushes it with zstd and fixed file times</td></tr>
+<tr><td>App code</td><td>The agent clones it and sends a tar on stdin</td><td>Later: BuildKit gets it from git by commit</td></tr>
+</table></div>
 
-<h3>What we do not plan</h3>
+<h2>Order of work</h2>
+<ol>
+<li><b>Measure.</b> Run test builds on one server for each CPU type, for the cases in Tests below, with 3 real groups. Write down the time, the bytes pushed and pulled, and the size of each layer.</li>
+<li><b>Quick wins on today's Dockerfile.</b> Cache-aware scheduling, asset archives with frappe, and the BuildKit push. Each has its own setting, so it can be turned off. Compare the cache hits, the build time and the bytes pushed with step 1.</li>
+<li><b>The new Dockerfile.</b> Generate one stage for each app. First run it next to the old build and compare the files of both images. Then turn it on for each group.</li>
+<li><b>Smaller sources.</b> Get app code from git in BuildKit, and stop the copy of <code>node_modules</code> on the app server when it sets up a bench.</li>
+</ol>
+
+<h2>Tests</h2>
 <ul>
-<li>A shared NFS disk for BuildKit state. BuildKit needs a fast local file system.</li>
-<li>One central builder. It is a single point of failure, and one machine cannot run all builds.</li>
-<li>A full cache export on each build. It moves every intermediate layer on every build.</li>
+<li>A cold build, and the same build again.</li>
+<li>One app added, and one app removed.</li>
+<li>A new app commit with the same packages.</li>
+<li>One Python package version changed.</li>
+<li>System packages changed.</li>
+<li>Several builds at the same time with shared packages.</li>
+<li>The same build on another server.</li>
 </ul>
+<p>For each, compare the time, CPU, disk I/O, bytes pushed and bytes pulled on a clean app server and on one that already runs a similar bench.</p>
 
-<h2 id="push">Push and pull path</h2>
-<p>Today BuildKit loads the image into the Docker daemon, and then the Docker SDK reads each layer again and compresses it with gzip to push it. Two changes:</p>
-<ul>
-<li><b>BuildKit pushes the image itself.</b> It already has the compressed layers in its cache. This needs the docker-container driver of buildx or the containerd image store.</li>
-<li><b>zstd compression.</b> zstd unpacks faster than gzip on the app server. The app servers' Docker version must support zstd layers before we turn it on.</li>
-</ul>
-<p>The asset upload step now makes a container from the loaded image to copy the new assets out. With asset archives, the build exports the archive directly with <code>--output type=local</code>, so the image does not need to be loaded.</p>
-<p>On the app server, setting up a new bench copies <code>sites/</code> out of the image with <code>cp -LR</code>. That follows links, and <code>sites/assets/&lt;app&gt;/node_modules</code> is a link, so it can copy node_modules to the host for each new bench. This is likely, not measured. Phase 0 measures it.</p>
-
-<h2 id="risks">Hard questions</h2>
-<h3>A global Python lock can fail where today's install works</h3>
-<p>Today the apps install one after another. When two apps need different versions of a package, the last app wins, and nothing fails. A global lock turns that into a build failure for groups that deploy fine today. That breaks existing behavior.</p>
-<p>Answer: when the lock fails, install the apps one after another in the Python env stage, as today, and log the conflict. The app stages stay separate, so most of the gain stays.</p>
-
-<h3>Asset builds may need more than the app itself</h3>
-<p>The esbuild of frappe needs frappe's source and node_modules. A frontend can import from the apps it requires, such as a shared UI package. If the key of an asset stage includes the frappe commit, it misses for every new frappe commit, and there were 134 frappe commits in one day.</p>
-<p>Answer: the key uses the frappe major version and the app commit, as the Press store and pilot do today. The stage sees the sources of the app's required apps. Phase 2 compares the files of the new image with the old image for a sample of groups before it changes any group.</p>
-
-<h3>Is the gain worth a new Dockerfile generator?</h3>
-<p>Phase 1 does not need the generator. It gives the scheduling and asset gains on the current Dockerfile. Phase 2 starts only if phase 1 numbers show that the layer chain and the image size are still the main cost.</p>
-
-<h2 id="open">Open questions</h2>
+<h2>Open questions</h2>
 <ul>
 <li>Which apps use node at runtime, or import from apps that are not in <code>required_apps</code>?</li>
-<li>Does frappe need its <code>.git</code> folder at runtime? It reads the branch and the commit. A smaller <code>.git</code> would make the source layer smaller.</li>
-<li>Which Docker version and image store run on the build servers and the app servers?</li>
-<li>How often does each part of the Python lock change between two builds of a group? This decides the Python groups.</li>
-<li>How long does the <code>cp -LR</code> step take on the app server?</li>
-<li>How many groups use custom packages, environment variables or install scripts? These groups cannot share asset archives. Measured: 71 of 3,246 builds in one day had environment variables, and 10 had custom packages.</li>
+<li>Does the image need the full <code>.git</code> folder of each app? frappe reads the branch and the commit from it.</li>
+<li>Which Docker version runs on the app servers? zstd layers need a recent one.</li>
+<li>How often does each part of the Python lock change? This decides the Python layers.</li>
 </ul>
 
-<h2 id="phases">Phases and checks</h2>
-<table>
-<tr><th>Phase</th><th>Work</th><th>Exit check</th><th>Rollback</th></tr>
-<tr><td>0. Measure</td><td>A test bench of builds on one build server for each CPU type. The 9 scenarios below on 3 real groups, 3 runs each. Time for export, push and pull. Layer sizes. Lock change rate.</td><td>A baseline table for each scenario</td><td>None needed</td></tr>
-<tr><td>1. Quick wins</td><td>Cache-aware scheduling. Asset archives in the pilot format, with frappe included and uploads from all builds. Separate cache mounts for uv and yarn. BuildKit push with zstd and fixed timestamps.</td><td>frappe layer hit rate, build time and push bytes against phase 0</td><td>A setting for each change</td></tr>
-<tr><td>2. Generated Dockerfile</td><td>Global lock, one stage for each app, the layer layout above, no node_modules in the final image. First as a shadow build that compares the file tree with the old image.</td><td>Same files as the old image. Push and pull bytes against phase 1</td><td>Setting for each group</td></tr>
-<tr><td>3. Sources and size</td><td>Git sources by commit in BuildKit. Smaller <code>.git</code>. Fix the node_modules copy on the app server.</td><td>Clone and context time near zero</td><td>Setting</td></tr>
-<tr><td>4. Only if needed</td><td>pnpm, apt-cacher-ng, registry cache export.</td><td>Numbers from phases 1 to 3</td><td></td></tr>
-</table>
-
-<h3>Benchmark scenarios</h3>
-<ol>
-<li>Cold build.</li>
-<li>The same build again.</li>
-<li>One app added.</li>
-<li>One app removed.</li>
-<li>A new app commit with the same dependencies.</li>
-<li>One Python dependency version changed.</li>
-<li>System packages changed.</li>
-<li>Several builds at the same time with shared dependencies.</li>
-<li>The same build on another server.</li>
-</ol>
-<p>For each: total time, CPU, disk I/O, network bytes, cache hit rate, image size, layer count, bytes pushed and bytes pulled on a clean app server and on one that already runs a similar bench.</p>
-
-<h2 id="sources">Sources</h2>
+<h2>Sources</h2>
 <ul>
-<li>Press (deploy candidate, build, scheduler, asset store): <a href="https://github.com/frappe/press">github.com/frappe/press</a></li>
-<li>Agent (image builder, bench setup): <a href="https://github.com/frappe/agent">github.com/frappe/agent</a></li>
-<li>Pilot prebuilt assets: <a href="https://github.com/frappe/pilot/blob/develop/docs/prebuilt-assets.md">docs/prebuilt-assets.md</a></li>
-<li>Dockerfile <code>COPY --link</code>: <a href="https://docs.docker.com/reference/dockerfile/#copy---link">Dockerfile reference</a></li>
-<li>BuildKit image exporter options (compression, <code>rewrite-timestamp</code>): <a href="https://docs.docker.com/build/exporters/image-registry/">Image and registry exporters</a></li>
-<li>Build cache backends: <a href="https://docs.docker.com/build/cache/backends/">Cache storage backends</a></li>
-<li>Layer limit near 125: <a href="https://git.uninsane.org/colin/nixpkgs/commit/8adaae2df21852806782e659947bd7e3ff86eee5">Nixpkgs dockerTools commit</a></li>
-<li>Rendezvous hashing: <a href="https://en.wikipedia.org/wiki/Rendezvous_hashing">Wikipedia</a></li>
+<li><a href="https://github.com/frappe/press">Press</a>: deploy candidate, build, scheduler and asset store</li>
+<li><a href="https://github.com/frappe/agent">Agent</a>: image builder and bench setup</li>
+<li><a href="https://github.com/frappe/pilot/blob/develop/docs/prebuilt-assets.md">Pilot prebuilt assets</a></li>
+<li><a href="https://docs.docker.com/reference/dockerfile/#copy---link">Dockerfile <code>COPY --link</code></a></li>
+<li><a href="https://docs.docker.com/build/exporters/image-registry/">BuildKit image exporter: compression and <code>rewrite-timestamp</code></a></li>
+<li><a href="https://git.uninsane.org/colin/nixpkgs/commit/8adaae2df21852806782e659947bd7e3ff86eee5">Layer limit near 125</a></li>
+<li><a href="https://en.wikipedia.org/wiki/Rendezvous_hashing">Rendezvous hashing</a></li>
 </ul>
 </main>
 </body>
