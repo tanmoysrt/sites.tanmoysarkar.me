@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frappe Cloud image build: faster builds, smaller pushes and pulls</title>
+<meta name="description" content="Brainstorm and plan to make Frappe Cloud bench image builds fast and to move fewer bytes on push and pull: measured baseline, root causes, ideas with verdicts, target layer layout, asset archives, cache-aware scheduling and phases.">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fbfbf9; --ink: #1f2226; --muted: #63676e; --line: #e2e0da; --code: #f1f0ec;
+  --accent: #2f6f62; --soft: #e9f3f0; --warn: #8a4f0f; --warn-soft: #fbf0e0; --bad: #9b2c2c;
+  --pele-bg: #fbfbf9; --pele-fg: #1f2226; --pele-muted: #63676e; --pele-line: #8a8e95;
+  --pele-surface: #f3f2ee; --pele-surface-alt: #eae9e4; --pele-border: #cdcac2; --pele-accent: #7fb3a6;
+  --pele-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --pele-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace; --pele-radius: 5px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16181a; --ink: #e4e2dd; --muted: #9ea2a8; --line: #2d3035; --code: #222529;
+    --accent: #8cc7b8; --soft: #1b2a27; --warn: #efc07c; --warn-soft: #31271a; --bad: #f19a9a;
+    --pele-bg: #16181a; --pele-fg: #e4e2dd; --pele-muted: #9ea2a8; --pele-line: #8a8d94;
+    --pele-surface: #212428; --pele-surface-alt: #292c31; --pele-border: #444850; --pele-accent: #8cc7b8;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.62 var(--pele-font); overflow-wrap: break-word; }
+main { max-width: 880px; margin: 0 auto; padding: 40px 16px 88px; }
+h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; }
+h2 { font-size: 22px; margin: 52px 0 8px; padding-top: 16px; border-top: 1px solid var(--line); }
+h3 { font-size: 17px; margin: 30px 0 6px; }
+p, li { max-width: 74ch; }
+.lead { color: var(--muted); font-size: 17px; margin-top: 0; }
+a { color: var(--accent); }
+code { font: 0.86em/1.4 var(--pele-font-mono); background: var(--code); padding: 0.1em 0.35em; border-radius: 4px; }
+pre { font: 13px/1.55 var(--pele-font-mono); background: var(--code); padding: 14px 16px; border-radius: 8px; overflow-x: auto; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; font-size: 14.5px; margin: 12px 0; display: block; overflow-x: auto; }
+th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.box { border-radius: 8px; padding: 12px 16px; margin: 16px 0; }
+.note { background: var(--soft); }
+.ask { background: var(--warn-soft); }
+.ask strong { color: var(--warn); }
+.diagram { margin: 16px 0; overflow-x: auto; }
+.diagram svg { min-width: min(var(--diagram-width, 520px), 520px); max-width: 100%; height: auto; }
+.tag { display: inline-block; font-size: 12px; line-height: 1.6; padding: 0 8px; border-radius: 10px; background: var(--code); color: var(--muted); white-space: nowrap; }
+.keep { background: var(--soft); color: var(--accent); }
+.drop { background: var(--warn-soft); color: var(--warn); }
+.kind { font-size: 12px; color: var(--muted); }
+nav ol { padding-left: 20px; columns: 2; font-size: 14.5px; }
+@media (max-width: 620px) { nav ol { columns: 1; } }
+.pele .hot rect, .pele .hot polygon { stroke: var(--bad) !important; stroke-width: 1.6px !important; }
+.pele .new rect, .pele .new polygon { stroke: var(--accent) !important; stroke-width: 1.6px !important; }
+</style>
+</head>
+<body>
+<main>
+<h1>Frappe Cloud image build: faster builds, smaller pushes and pulls</h1>
+<p class="lead">Each deploy on Frappe Cloud builds a Docker image of a bench, pushes it to a registry and pulls it on the app servers. This page measures where the time and the bytes go, lists the ideas we brainstormed with a verdict for each, and proposes a design and an order of work.</p>
+
+<div class="box note"><strong>Status:</strong> brainstorm and proposal. Nothing on this page is built yet. Each number says if it was measured or estimated. Measured numbers come from production data on 2026-12-19, read-only.</div>
+
+<nav><ol>
+<li><a href="#context">Context</a></li>
+<li><a href="#today">How a build works today</a></li>
+<li><a href="#measured">What we measured</a></li>
+<li><a href="#causes">Four root causes</a></li>
+<li><a href="#ideas">Idea board</a></li>
+<li><a href="#layers">Layer layout</a></li>
+<li><a href="#node">node_modules out of the image</a></li>
+<li><a href="#python">Python env: grouped layers</a></li>
+<li><a href="#assets">Asset archives</a></li>
+<li><a href="#islands">Islands</a></li>
+<li><a href="#cache">Cache across build servers</a></li>
+<li><a href="#push">Push and pull path</a></li>
+<li><a href="#risks">Hard questions</a></li>
+<li><a href="#open">Open questions</a></li>
+<li><a href="#phases">Phases and checks</a></li>
+<li><a href="#sources">Sources</a></li>
+</ol></nav>
+
+<h2 id="context">Context</h2>
+<p>A <b>release group</b> (a "bench group" in the dashboard) is a set of Frappe apps at fixed commits. When a user deploys it, Press makes a <b>deploy candidate</b>, a frozen copy of the apps, their commits and the dependency versions. A <b>build</b> turns the candidate into one Docker image for each CPU architecture. The app servers then pull that image and start the bench from it.</p>
+<p>Builds happen often. In 7 days there were 19,354 successful builds and 1,100 failed builds, about 2,750 builds each day. A build takes 356 s on average. Then the app server needs about 173 s more to pull the image and make the bench. A user waits for both.</p>
+<p>The goal has three parts:</p>
+<ul>
+<li>Make warm builds fast, where most inputs did not change.</li>
+<li>Push fewer bytes from the build server to the registry.</li>
+<li>Pull fewer bytes from the registry to the app servers.</li>
+</ul>
+<p>The image that runs must stay the same: the same apps in the same order, the same assets and the same Python env.</p>
+
+<h2 id="today">How a build works today</h2>
+<p>Press renders a Dockerfile from a template and sends it to one build server in an agent job. The agent on the build server clones the apps, makes the build context, runs BuildKit and pushes the image.</p>
+
+<script type="text/mermaid" data-label="Build flow today: Press renders the Dockerfile and picks a build server. The agent clones apps, makes a gzip tar of the context, runs docker buildx with the tar on stdin, and pushes the full image to the registry. The app server pulls the image on deploy.">
+flowchart TB
+  P[Press<br/>render Dockerfile] --> S[Scheduler<br/>pick server by load]
+  subgraph bs[Build server]
+    direction LR
+    C[Clone apps<br/>depth 1] --> X[Context<br/>copy + tar.gz]
+    X -->|stdin| B[buildx build<br/>one layer per app]
+    B --> U[docker push]
+  end
+  S -->|agent job| C
+  U --> R[(Registry)]
+  R -->|docker pull| A[App server<br/>new bench]
+</script>
+
+<p>The Dockerfile has three parts:</p>
+<ol>
+<li><b>Base layers:</b> apt packages, redis, Python, wkhtmltopdf, fonts, node, yarn, pip and bench.</li>
+<li><b>frappe:</b> <code>bench init</code> makes the Python env, installs frappe, installs its JS packages and builds its assets.</li>
+<li><b>One layer for each app</b>, in group order: <code>bench get-app</code> installs the app's Python package, its JS packages, and builds its assets. Groups with the app cache on use stored assets from an S3 store in place of the asset build.</li>
+</ol>
+<p>BuildKit caches each layer on the disk of the build server that made it. A layer is reused only if the same layer below it was reused too.</p>
+
+<h2 id="measured">What we measured</h2>
+
+<h3>Time for one build</h3>
+<p>Averages of the steps of successful build jobs over 2 days, about 6,500 jobs.</p>
+<table>
+<tr><th>Step</th><th class="num">Average</th><th class="num">Max</th></tr>
+<tr><td>Clone repositories</td><td class="num">33 s</td><td class="num">4,415 s</td></tr>
+<tr><td>Validations</td><td class="num">11 s</td><td class="num">48 s</td></tr>
+<tr><td>Build image (apps 163 s, base 23 s, context and export about 50 s)</td><td class="num">237 s</td><td class="num">4,439 s</td></tr>
+<tr><td>Push image</td><td class="num">73 s</td><td class="num">592 s</td></tr>
+<tr><td>Pull and set up the bench on the app server</td><td class="num">173 s</td><td class="num">3,816 s</td></tr>
+</table>
+
+<h3>Cache hits</h3>
+<ul>
+<li>Base layers hit the cache in 91% of builds.</li>
+<li>App layers hit the cache in only 19% of builds.</li>
+<li>The frappe layer hits the cache in 53% of builds. When it misses, every app layer above it rebuilds too.</li>
+</ul>
+<p>We looked at the 1,539 frappe layer misses of one day. The key of a layer is the frappe commit, the dependency versions, the app cache flag and the CPU type.</p>
+<table>
+<tr><th>Why the frappe layer missed</th><th class="num">Misses</th></tr>
+<tr><td>The same key was built earlier on <b>another</b> build server</td><td class="num">568</td></tr>
+<tr><td>The same key was built earlier on the <b>same</b> server: the cache was removed, or the two builds ran at the same time</td><td class="num">525</td></tr>
+<tr><td>A new key (a new frappe commit or new versions)</td><td class="num">about 428</td></tr>
+<tr><td>Other</td><td class="num">18</td></tr>
+</table>
+<p>So about 70% of these misses were for work that was already done somewhere.</p>
+
+<h3>Same server or another server</h3>
+<p>Over 2 days, only 23% of repeat builds of a group ran on the same server as the group's previous build (992 of 4,397). Those builds took a median of 159 s. Repeat builds on another server took a median of 290 s. This is a correlation, not a controlled test, but the gap is large.</p>
+
+<h3>Bytes pushed</h3>
+<p>We read the push output of 149 random builds from one day. Sizes are before compression.</p>
+<table>
+<tr><th>Metric</th><th class="num">Value</th></tr>
+<tr><td>Pushed in one build</td><td class="num">median 2.4 GB, mean 3.4 GB, p90 7.1 GB</td></tr>
+<tr><td>Layers uploaded / already in the repository / mounted from another repository</td><td class="num">2,355 / 1,653 / 1,715</td></tr>
+<tr><td>frappe layer, when uploaded (76 of 149 builds)</td><td class="num">median 2.8 GB</td></tr>
+<tr><td>erpnext / hrms / crm layer, when uploaded</td><td class="num">876 / 642 / 577 MB</td></tr>
+<tr><td>Pushed in one day (estimate: mean times 2,750 builds)</td><td class="num">about 9 TB</td></tr>
+</table>
+<p>The registry already reuses a layer that exists in another repository. The problem is not the registry. The problem is that each build makes many new layers.</p>
+
+<h3>What fills the big layers</h3>
+<p>We installed the public apps on a laptop at a recent commit and measured each part.</p>
+<script type="text/mermaid" data-label="Contents of the frappe layer, measured locally: Python env 1,362 MB, node_modules 1,318 MB, source with git 154 MB.">
+pie showData
+  title frappe layer, MB
+  "Python env" : 1362
+  "node_modules" : 1318
+  "Source with .git" : 154
+</script>
+<table>
+<tr><th>App</th><th class="num">Source with .git</th><th class="num">node_modules</th><th>Where the node_modules are</th></tr>
+<tr><td>frappe</td><td class="num">154 MB</td><td class="num">1,318 MB</td><td>root 399, studio/frontend 443, flow 476</td></tr>
+<tr><td>hrms</td><td class="num">46 MB</td><td class="num">1,071 MB</td><td>frontend 519, islands 369, roster 183</td></tr>
+<tr><td>crm</td><td class="num">59 MB</td><td class="num">545 MB</td><td>frontend 524, root 21</td></tr>
+<tr><td>erpnext</td><td class="num">217 MB</td><td class="num">34 MB</td><td>root</td></tr>
+</table>
+<p>The largest Python packages in the frappe env are pyarrow (152 MB), plutoprint (145 MB), opencv (172 MB), litellm (90 MB) and onnxruntime (73 MB).</p>
+
+<h3>Where the build time goes inside one app step</h3>
+<p>One uncached frappe step took 154 s. yarn install took 26 s, the esbuild bundle took 10 s, and the JS installs and vite builds of the sub-apps (studio, flow and others) took most of the rest. The Python install is a small part, because bench uses uv by default since bench 5.28.</p>
+
+<h2 id="causes">Four root causes</h2>
+<ol>
+<li><b>The layer chain.</b> Each app layer sits on the layer of the app before it. A change in frappe or in one app rebuilds every app after it, and uploads all of them again.</li>
+<li><b>Each layer mixes fast and slow inputs.</b> The app source changes on each deploy. Its node_modules and Python packages change rarely, but they are in the same layer, so they are uploaded and downloaded again with each source change. node_modules are about half of the frappe layer and most of each frontend app layer.</li>
+<li><b>The cache is local to one server.</b> The scheduler picks the least loaded server, not the server that has the cache. The cache cleanup removes the cache when the disk is full.</li>
+<li><b>The asset store is almost empty.</b> It skips frappe. Only public groups can upload, and they ran 4 builds in one day. Only 22% of builds read it.</li>
+</ol>
+
+<h2 id="ideas">Idea board</h2>
+<p>Each idea has a goal, the expected gain and a verdict. "Measured" means a number from the data above. "Estimate" means a guess that phase 0 must check.</p>
+<table>
+<tr><th>Idea</th><th>Goal</th><th>Gain</th><th>Cost</th><th>Verdict</th></tr>
+<tr><td>Generated multi-stage Dockerfile: one stage for each app, composed with <code>COPY --link</code></td><td>build, push, pull</td><td>Ends the layer chain (cause 1)</td><td>High</td><td><span class="tag keep">keep, core</span></td></tr>
+<tr><td>Take node_modules out of the final image</td><td>push, pull</td><td>About half of the frappe layer and most of each frontend app layer (measured)</td><td>Medium</td><td><span class="tag keep">keep</span></td></tr>
+<tr><td>JS installs keyed on the lockfile only</td><td>build</td><td>yarn install is 10 to 26 s per app (measured), skipped when the lockfile is the same</td><td>Low</td><td><span class="tag keep">keep</span></td></tr>
+<tr><td>Asset archives for each app commit: local, then S3, then the app's CI release, then build</td><td>build</td><td>Asset builds are most of the app step time</td><td>Medium</td><td><span class="tag keep">keep</span></td></tr>
+<tr><td>Cache-aware scheduling: send a group to the server that has its cache</td><td>build</td><td>Median 159 s against 290 s (measured correlation)</td><td>Low</td><td><span class="tag keep">keep, first</span></td></tr>
+<tr><td>BuildKit pushes the image itself, with zstd and reproducible timestamps</td><td>push, pull</td><td>Same input gives the same layer digest on each server, so it moves once</td><td>Low</td><td><span class="tag keep">keep</span></td></tr>
+<tr><td>Global Python lock with <code>uv pip compile</code> before the build</td><td>enabler</td><td>Small for speed. Lets app stages share one env without conflicts</td><td>Medium</td><td><span class="tag keep">keep</span></td></tr>
+<tr><td>Python env in 2 to 4 grouped layers, keyed on parts of the lock</td><td>push, pull</td><td>A change in one dependency moves one group, not 1.4 GB</td><td>Medium</td><td><span class="tag keep">keep, size by phase 0</span></td></tr>
+<tr><td>One layer for each Python package</td><td>push, pull</td><td>Same as grouped layers</td><td>High</td><td><span class="tag drop">drop</span> Docker refuses images with more than about 125 layers</td></tr>
+<tr><td>Separate one APT stage</td><td>build</td><td>Base is already 91% cached, 23 s</td><td>Low</td><td><span class="tag">keep as it is</span></td></tr>
+<tr><td>apt-cacher-ng on each build server</td><td>build</td><td>Part of 23 s</td><td>Medium, one more service</td><td><span class="tag drop">later</span></td></tr>
+<tr><td>Git sources in BuildKit by commit (<code>ADD repo.git#commit</code>)</td><td>build</td><td>Removes clone, copy and tar of app code (33 s clone, part of 50 s context)</td><td>Medium, private repos need a build secret</td><td><span class="tag keep">keep, later phase</span></td></tr>
+<tr><td>Registry cache import from the group's previous image</td><td>build</td><td>Reuse on another server without a rebuild</td><td>Low</td><td><span class="tag keep">keep, only for big stages</span></td></tr>
+<tr><td>Full <code>mode=max</code> cache export on each build</td><td>build</td><td>Reuse of all intermediate stages</td><td>High network use</td><td><span class="tag drop">drop</span> moves more bytes, not fewer</td></tr>
+<tr><td>Shared NFS for BuildKit state, or one central builder</td><td>build</td><td>One cache</td><td>Single point of failure, slow file system</td><td><span class="tag drop">drop</span></td></tr>
+<tr><td>Replace <code>bench get-app</code> with our own steps</td><td>build</td><td>Each step becomes a cacheable stage</td><td>Medium</td><td><span class="tag keep">keep</span> do not fork bench, write the 4 steps in the generator</td></tr>
+<tr><td>pnpm in place of yarn</td><td>build</td><td>Shared package store across apps</td><td>High, app compatibility</td><td><span class="tag drop">later</span></td></tr>
+</table>
+
+<h2 id="layers">Layer layout</h2>
+<p>A byte moves only when its layer digest is new. So the design has two rules:</p>
+<ul>
+<li>Each layer depends only on its own inputs. <code>COPY --link</code> makes a layer that does not depend on the layers below it.</li>
+<li>The same input gives the same digest on every server. BuildKit can set all file times to one fixed value (<code>rewrite-timestamp</code> with <code>SOURCE_DATE_EPOCH</code>), so two builds of the same input give the same bytes.</li>
+</ul>
+
+<script type="text/mermaid" data-label="Target build graph. Shared stages: base, then the Python env from the lock, then frappe. For each app, a JS dependency stage keyed on the lockfile feeds an app stage that starts from frappe and makes the app source and assets. The final image copies each app with COPY --link, plus one combined page-island stage.">
+flowchart LR
+  subgraph shared[Shared stages]
+    base[base<br/>apt, Python, node] --> env[Python env<br/>uv sync lock]
+    env --> fr[frappe<br/>source + assets]
+  end
+  subgraph perapp[For each app, in parallel]
+    d1[erpnext JS deps<br/>lockfile key] --> a1[erpnext<br/>source + assets]
+    d2[hrms JS deps<br/>lockfile key] --> a2[hrms<br/>source + assets]
+  end
+  fr --> a1
+  fr --> a2
+  a1 --> fin[final image<br/>COPY #45;#45;link]
+  a2 --> fin
+  pi[page islands<br/>all apps' pages] --> fin
+  class a1,a2,fin new
+  classDef new stroke-width:1px
+</script>
+
+<table>
+<tr><th>Layer in the final image</th><th>Key</th><th>Changes</th></tr>
+<tr><td>Base: apt, Python, node runtime, redis, fonts, chromium</td><td>Template version</td><td>Rarely</td></tr>
+<tr><td>Python deps, in 2 to 4 groups</td><td>Hash of that part of the lock</td><td>Rarely</td></tr>
+<tr><td>frappe realtime deps (production node packages for socket.io only)</td><td>frappe package.json and yarn.lock</td><td>Rarely</td></tr>
+<tr><td>Source, one layer for each app</td><td>App commit</td><td>When the app changes</td></tr>
+<tr><td>Assets, one layer for each app</td><td>App commit and frappe major version</td><td>When the app changes</td></tr>
+<tr><td>Page islands (one combined build)</td><td>Hash of the page inputs of all apps</td><td>When a page changes</td></tr>
+<tr><td>apps.txt, merged assets.json, config, editable install links</td><td>Group</td><td>Each build, a few KB</td></tr>
+</table>
+<p>This gives about 20 to 30 layers, far below the limit.</p>
+<p><b>Example.</b> A new frappe commit today uploads the 2.8 GB frappe layer and every app layer above it. With this layout it uploads the frappe source and the frappe assets, and maybe the page islands. That is about 200 MB. This number is an estimate. The erpnext and hrms layers keep their digests, so the registry and the app servers already have them.</p>
+<p><b>Order of apps.</b> <code>apps.txt</code> must keep the group order, because hook precedence follows it. The <code>required_apps</code> graph only decides which other app sources an app stage can see while it builds its assets.</p>
+
+<h2 id="node">node_modules out of the image</h2>
+<p>node_modules are build inputs. The built assets in <code>public/dist</code> and the SPA output folders are what the site serves. We found no frappe Python, HTML or JSON file that serves a file from node_modules at runtime.</p>
+<p>Three things still need care:</p>
+<ul>
+<li><b>Realtime.</b> frappe's socket.io server runs on node and needs some of frappe's packages. Keep a production-only install of frappe's root packages.</li>
+<li><b>Patch builds.</b> A patch build changes an app inside a running container and runs <code>bench build</code> there. Without node_modules it must use the asset archive for the new commit.</li>
+<li><b>Other apps.</b> An app can use node at runtime. We did not check all apps. Phase 0 must scan the common apps.</li>
+</ul>
+<p>The JS dependency stages stay in the local BuildKit cache, so a later build with the same lockfile does not install again.</p>
+
+<h2 id="python">Python env: grouped layers</h2>
+<p>One layer for each Python package does not work. The frappe env alone has 438 entries in site-packages, and Docker refuses images with more than about 125 layers. Each layer also costs one request on push and one extract step on pull.</p>
+<p>The useful part of the idea is size: when one package changes, only its bytes should move. Grouped layers get most of that:</p>
+<ol>
+<li>frappe's dependencies. Almost every group shares them.</li>
+<li>Large native packages, such as pyarrow, opencv and onnxruntime. They are big and change rarely.</li>
+<li>The extra dependencies of the group's other apps.</li>
+</ol>
+<p>Each app is then installed with <code>uv pip install --no-deps -e</code>. That writes only a few small files to site-packages, so it goes in the small last layer.</p>
+<p>With a warm uv cache, a full install from a lock takes a few seconds, because uv only copies files. This is an estimate. Phase 0 measures it.</p>
+
+<h2 id="assets">Asset archives</h2>
+<p>Asset builds are the slowest part of an app step. The same app commit gives the same assets in every group, so each archive should be built once and reused everywhere.</p>
+
+<h3>Archive format</h3>
+<p>Pilot (the self-hosted bench manager) already has a good format. Each archive is <code>&lt;app&gt;-&lt;commit&gt;.tar.gz</code> with a <code>.sha256</code> file. Its <code>manifest.json</code> holds the app name, the commit, the paths in the archive, and the app's entries of <code>assets.json</code> and <code>assets-rtl.json</code>. The paths are <code>&lt;app&gt;/public/dist</code>, each SPA output folder and HTML file from <code>[tool.bench.assets]</code> in pyproject.toml, Studio app builds, and files the build writes that git ignores.</p>
+<p>The Press store today is weaker. It packs the files that are newer than a marker file, and it rebuilds <code>assets.json</code> by scanning file names. That scan misses keys that file names do not show, such as islands.</p>
+
+<h3>Lookup order</h3>
+<p>The agent finds each app's archive before BuildKit starts, so the build itself needs no network.</p>
+<script type="text/mermaid" data-label="Asset lookup for each app: check the local cache on the build server, then the S3 store, then the app's CI release. If none has it, the app stage builds the assets, and the build exports the archive to S3 and the local cache.">
+flowchart TB
+  q{Local cache<br/>has app-commit?} -->|yes| use[Put archive in<br/>build context]
+  q -->|no| s3{S3 store<br/>has it?}
+  s3 -->|yes| keep1[Copy to local] --> use
+  s3 -->|no| gh{App CI release<br/>has it?}
+  gh -->|yes, sha256 ok| keep2[Copy to S3 and local] --> use
+  gh -->|no| build[App stage builds assets]
+  build --> exp[Export archive<br/>to S3 and local]
+</script>
+
+<h3>Trust</h3>
+<p>Today only public groups upload, because a private group's other apps or custom packages could change what gets built for a shared app. With one stage for each app, the other apps of the group cannot reach that stage. So the rule can be:</p>
+<ul>
+<li>A <b>shared name</b> (<code>&lt;app&gt;-&lt;commit&gt;</code>) only for archives from the app's own CI, or from an app stage whose inputs are all public sources on the standard base, with no custom packages, environment variables or install scripts.</li>
+<li>Any other archive gets the app source in its name, so only that source uses it.</li>
+</ul>
+<p>Then every build can fill the store safely, not only public groups.</p>
+
+<h2 id="islands">Islands</h2>
+<p>An <b>island</b> is a small Vue bundle that frappe mounts inside a desk page. There are three kinds, and each needs a different home.</p>
+<table>
+<tr><th>Kind</th><th>Built by</th><th>Where it goes</th></tr>
+<tr><td>Framework islands, such as charts</td><td><code>build-framework.js</code> in frappe</td><td>The frappe archive</td></tr>
+<tr><td>Page islands of all apps (version-16 today)</td><td>One combined <code>build-pages.js</code> for every page on the bench, so all pages share one vue chunk</td><td>Its own stage, keyed on the page inputs of all apps. Also stored in S3</td></tr>
+<tr><td>Studio app builds</td><td>frappe's Studio build in Python</td><td>The app archive</td></tr>
+</table>
+<p>The combined page-island stage runs only when an app other than frappe has pages. If no other app has pages, the page islands in frappe's archive are correct as they are. Pilot already has this logic.</p>
+<p>A frappe change (frappe/frappe#49270) makes each app build its own page islands. When it reaches the release branches, each app archive carries its own page islands and the combined stage goes away.</p>
+
+<h2 id="cache">Cache across build servers</h2>
+<p>The cheapest byte is the one that does not move. So the order is: keep the cache local, make misses cheap with small artifacts, and use the network for large layers only when nothing else works.</p>
+
+<h3>1. Cache-aware scheduling</h3>
+<p><b>Rendezvous hashing</b> gives each group a fixed order of build servers. For each server, hash the group name with the server name, and sort the servers by the result. The scheduler takes the first server in that order that has room by the current load check. If none has room, it takes the least loaded server, as it does today.</p>
+<script type="text/mermaid" data-label="Cache-aware scheduling: rank servers by a hash of group and server name, take the first with room, else take the least loaded server as today.">
+flowchart LR
+  b[Build of group G] --> h[Rank servers by<br/>hash of G + server]
+  h --> r{First server<br/>with room?}
+  r -->|yes| s1[Build there<br/>warm cache]
+  r -->|no| s2[Least loaded server<br/>as today]
+</script>
+<ul>
+<li>Groups spread evenly over the servers, so the load stays balanced.</li>
+<li>When one server stops or is cleaned, only its groups move. The order of the others does not change.</li>
+<li>The hash uses the group, not the frappe commit. A popular frappe commit is in thousands of groups. A hash on it would send all of them to one server.</li>
+<li>Shared layers, such as the frappe base for a new commit, get built once on each server. That is a handful of builds for each commit, against hundreds of misses today.</li>
+</ul>
+
+<h3>2. Make misses cheap</h3>
+<p>Asset archives come from the local disk or S3. They are small compared to layers. The uv and yarn caches stay on the local disk. With node_modules out of the image, a JS dependency miss is a local install from the yarn cache.</p>
+
+<h3>3. Registry cache, only for big stages</h3>
+<p>BuildKit can read cache from the group's previous image in the registry (inline cache). This needs no extra push. We plan to use it only for the big stages that change rarely, such as the Python env groups. We must check that BuildKit does not download a layer that only goes to the export of the same registry.</p>
+
+<h3>What we do not plan</h3>
+<ul>
+<li>A shared NFS disk for BuildKit state. BuildKit needs a fast local file system.</li>
+<li>One central builder. It is a single point of failure, and one machine cannot run all builds.</li>
+<li>A full cache export on each build. It moves every intermediate layer on every build.</li>
+</ul>
+
+<h2 id="push">Push and pull path</h2>
+<p>Today BuildKit loads the image into the Docker daemon, and then the Docker SDK reads each layer again and compresses it with gzip to push it. Two changes:</p>
+<ul>
+<li><b>BuildKit pushes the image itself.</b> It already has the compressed layers in its cache. This needs the docker-container driver of buildx or the containerd image store.</li>
+<li><b>zstd compression.</b> zstd unpacks faster than gzip on the app server. The app servers' Docker version must support zstd layers before we turn it on.</li>
+</ul>
+<p>The asset upload step now makes a container from the loaded image to copy the new assets out. With asset archives, the build exports the archive directly with <code>--output type=local</code>, so the image does not need to be loaded.</p>
+<p>On the app server, setting up a new bench copies <code>sites/</code> out of the image with <code>cp -LR</code>. That follows links, and <code>sites/assets/&lt;app&gt;/node_modules</code> is a link, so it can copy node_modules to the host for each new bench. This is likely, not measured. Phase 0 measures it.</p>
+
+<h2 id="risks">Hard questions</h2>
+<h3>A global Python lock can fail where today's install works</h3>
+<p>Today the apps install one after another. When two apps need different versions of a package, the last app wins, and nothing fails. A global lock turns that into a build failure for groups that deploy fine today. That breaks existing behavior.</p>
+<p>Answer: when the lock fails, install the apps one after another in the Python env stage, as today, and log the conflict. The app stages stay separate, so most of the gain stays.</p>
+
+<h3>Asset builds may need more than the app itself</h3>
+<p>The esbuild of frappe needs frappe's source and node_modules. A frontend can import from the apps it requires, such as a shared UI package. If the key of an asset stage includes the frappe commit, it misses for every new frappe commit, and there were 134 frappe commits in one day.</p>
+<p>Answer: the key uses the frappe major version and the app commit, as the Press store and pilot do today. The stage sees the sources of the app's required apps. Phase 2 compares the files of the new image with the old image for a sample of groups before it changes any group.</p>
+
+<h3>Is the gain worth a new Dockerfile generator?</h3>
+<p>Phase 1 does not need the generator. It gives the scheduling and asset gains on the current Dockerfile. Phase 2 starts only if phase 1 numbers show that the layer chain and the image size are still the main cost.</p>
+
+<h2 id="open">Open questions</h2>
+<ul>
+<li>Which apps use node at runtime, or import from apps that are not in <code>required_apps</code>?</li>
+<li>Does frappe need its <code>.git</code> folder at runtime? It reads the branch and the commit. A smaller <code>.git</code> would make the source layer smaller.</li>
+<li>Which Docker version and image store run on the build servers and the app servers?</li>
+<li>How often does each part of the Python lock change between two builds of a group? This decides the Python groups.</li>
+<li>How long does the <code>cp -LR</code> step take on the app server?</li>
+<li>How many groups use custom packages, environment variables or install scripts? These groups cannot share asset archives. Measured: 71 of 3,246 builds in one day had environment variables, and 10 had custom packages.</li>
+</ul>
+
+<h2 id="phases">Phases and checks</h2>
+<table>
+<tr><th>Phase</th><th>Work</th><th>Exit check</th><th>Rollback</th></tr>
+<tr><td>0. Measure</td><td>A test bench of builds on one build server for each CPU type. The 9 scenarios below on 3 real groups, 3 runs each. Time for export, push and pull. Layer sizes. Lock change rate.</td><td>A baseline table for each scenario</td><td>None needed</td></tr>
+<tr><td>1. Quick wins</td><td>Cache-aware scheduling. Asset archives in the pilot format, with frappe included and uploads from all builds. Separate cache mounts for uv and yarn. BuildKit push with zstd and fixed timestamps.</td><td>frappe layer hit rate, build time and push bytes against phase 0</td><td>A setting for each change</td></tr>
+<tr><td>2. Generated Dockerfile</td><td>Global lock, one stage for each app, the layer layout above, no node_modules in the final image. First as a shadow build that compares the file tree with the old image.</td><td>Same files as the old image. Push and pull bytes against phase 1</td><td>Setting for each group</td></tr>
+<tr><td>3. Sources and size</td><td>Git sources by commit in BuildKit. Smaller <code>.git</code>. Fix the node_modules copy on the app server.</td><td>Clone and context time near zero</td><td>Setting</td></tr>
+<tr><td>4. Only if needed</td><td>pnpm, apt-cacher-ng, registry cache export.</td><td>Numbers from phases 1 to 3</td><td></td></tr>
+</table>
+
+<h3>Benchmark scenarios</h3>
+<ol>
+<li>Cold build.</li>
+<li>The same build again.</li>
+<li>One app added.</li>
+<li>One app removed.</li>
+<li>A new app commit with the same dependencies.</li>
+<li>One Python dependency version changed.</li>
+<li>System packages changed.</li>
+<li>Several builds at the same time with shared dependencies.</li>
+<li>The same build on another server.</li>
+</ol>
+<p>For each: total time, CPU, disk I/O, network bytes, cache hit rate, image size, layer count, bytes pushed and bytes pulled on a clean app server and on one that already runs a similar bench.</p>
+
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Press (deploy candidate, build, scheduler, asset store): <a href="https://github.com/frappe/press">github.com/frappe/press</a></li>
+<li>Agent (image builder, bench setup): <a href="https://github.com/frappe/agent">github.com/frappe/agent</a></li>
+<li>Pilot prebuilt assets: <a href="https://github.com/frappe/pilot/blob/develop/docs/prebuilt-assets.md">docs/prebuilt-assets.md</a></li>
+<li>Dockerfile <code>COPY --link</code>: <a href="https://docs.docker.com/reference/dockerfile/#copy---link">Dockerfile reference</a></li>
+<li>BuildKit image exporter options (compression, <code>rewrite-timestamp</code>): <a href="https://docs.docker.com/build/exporters/image-registry/">Image and registry exporters</a></li>
+<li>Build cache backends: <a href="https://docs.docker.com/build/cache/backends/">Cache storage backends</a></li>
+<li>Layer limit near 125: <a href="https://git.uninsane.org/colin/nixpkgs/commit/8adaae2df21852806782e659947bd7e3ff86eee5">Nixpkgs dockerTools commit</a></li>
+<li>Rendezvous hashing: <a href="https://en.wikipedia.org/wiki/Rendezvous_hashing">Wikipedia</a></li>
+</ul>
+</main>
+</body>
+</html>
