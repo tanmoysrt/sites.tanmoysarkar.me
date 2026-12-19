@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Metal ZFS disk encryption</title>
-<meta name="description" content="Each Metal host keeps its VM data in encrypted ZFS datasets, so a disk that leaves the server is unreadable. At boot the TPM unlocks the data. Without a TPM, Atlas unlocks it through AWS KMS. No person takes part.">
+<meta name="description" content="VM data on each Metal host is in encrypted ZFS. At boot the TPM unlocks it, or AWS KMS when there is no TPM.">
 <script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.classList.add(t)}catch(e){}</script>
 <style>
 [data-syntax-theme=github]{--syntax-background: light-dark(#ffffff, #0d1117);--syntax-foreground: light-dark(#24292f, #c9d1d9);--syntax-comment: light-dark(#6e7781, #8b949e);--syntax-keyword: light-dark(#cf222e, #ff7b72);--syntax-operator: light-dark(#24292f, #c9d1d9);--syntax-string: light-dark(#0a3069, #a5d6ff);--syntax-constant: light-dark(#0550ae, #79c0ff);--syntax-function: light-dark(#8250df, #d2a8ff);--syntax-type: light-dark(#8250df, #d2a8ff);--syntax-variable: light-dark(#953800, #ffa657);--syntax-property: light-dark(#0550ae, #79c0ff);--syntax-tag: light-dark(#116329, #7ee787);--syntax-selector: light-dark(#8250df, #d2a8ff);--syntax-inserted: light-dark(#116329, #7ee787);--syntax-deleted: light-dark(#cf222e, #ff7b72);color-scheme:light dark}[data-syntax-theme=github] pre:has(code){background-color:var(--syntax-background);color:var(--syntax-foreground)}::highlight(comment),::highlight(quote){color:var(--syntax-comment)}::highlight(keyword),::highlight(storage),::highlight(at-rule),::highlight(doctype),::highlight(important),::highlight(section){color:var(--syntax-keyword)}::highlight(operator),::highlight(punctuation){color:var(--syntax-operator)}::highlight(string),::highlight(regexp),::highlight(attribute-value),::highlight(link),::highlight(raw){color:var(--syntax-string)}::highlight(numeric),::highlight(boolean),::highlight(constant),::highlight(symbol),::highlight(character-entity),::highlight(anchor),::highlight(entity){color:var(--syntax-constant)}::highlight(function),::highlight(decorator),::highlight(animation){color:var(--syntax-function)}::highlight(type),::highlight(support){color:var(--syntax-type)}::highlight(variable),::highlight(interpolation){color:var(--syntax-variable)}::highlight(property),::highlight(key),::highlight(attribute-name){color:var(--syntax-property)}::highlight(tag){color:var(--syntax-tag)}::highlight(selector){color:var(--syntax-selector)}::highlight(inserted){color:var(--syntax-inserted)}::highlight(deleted){color:var(--syntax-deleted)}
@@ -81,7 +81,7 @@ article > :last-child { margin-bottom: 0; }
   article { grid-column: 2; }
   .toc { position: sticky; top: 40px; right: auto; bottom: auto; grid-column: 3; align-self: start; max-width: 220px; margin-top: 48px; opacity: 1; visibility: visible; }
   .toc details { text-align: left; }
-  .toc summary { pointer-events: none; height: auto; max-width: none; padding: 0 0 8px 13px; border: 0; background: none; box-shadow: none; font-size: 13px; font-weight: 500; color: var(--faint); }
+  .toc summary { pointer-events: none; height: auto; max-width: none; padding: 0 0 8px; border: 0; background: none; box-shadow: none; font-size: 13px; font-weight: 500; color: var(--faint); }
   .toc summary :is(svg, span) { display: none; }
   .toc ol { position: static; width: auto; max-height: calc(100dvh - 120px); padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
   .toc a { padding: 5px 12px; border-radius: 0; border-left: 1px solid var(--line); line-height: 20px; }
@@ -353,7 +353,7 @@ sup a[data-footnote-ref] { text-decoration: none; font-size: 12px; padding: 0 2p
 <article>
 <header class="head">
 <h1>Metal ZFS disk encryption</h1>
-<p class="lead">Each Metal host keeps its VM data in encrypted ZFS datasets, so a disk that leaves the server is unreadable. At boot the TPM unlocks the data. Without a TPM, Atlas unlocks it through AWS KMS. No person takes part.</p>
+<p class="lead">VM data on each Metal host is in encrypted ZFS. At boot the TPM unlocks it, or AWS KMS when there is no TPM.</p>
 <p class="meta">Plan · December 2026 · 6 min read</p>
 </header>
 <dl class="stats"><div><dt>encrypted datasets on each host</dt><dd>5</dd></div><div><dt>from locked start to unlock, in the reboot test</dt><dd>3 s</dd></div><div><dt>people needed at boot</dt><dd>0</dd></div></dl>

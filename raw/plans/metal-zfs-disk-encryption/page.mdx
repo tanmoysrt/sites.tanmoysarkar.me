@@ -1,6 +1,6 @@
 ---
 title: Metal ZFS disk encryption
-lead: Each Metal host keeps its VM data in encrypted ZFS datasets, so a disk that leaves the server is unreadable. At boot the TPM unlocks the data. Without a TPM, Atlas unlocks it through AWS KMS. No person takes part.
+lead: VM data on each Metal host is in encrypted ZFS. At boot the TPM unlocks it, or AWS KMS when there is no TPM.
 kind: Plan
 date: December 2026
 ---
