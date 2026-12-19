@@ -35,7 +35,7 @@ The archive is the repository `tanmoysrt/sites.tanmoysarkar.me`, branch `main`. 
   ```
 
 - A demo can have its own HTML, CSS and scripts, because it is interactive. Keep its assets in its folder, with relative paths.
-- For a state chart, write Pele `stateDiagram-v2` in the MDX and follow dot:state-chart.
+- For a state chart, write Pele `stateDiagram-v2` in the MDX and follow the state chart of dot:diagram.
 
 ## Decks
 
