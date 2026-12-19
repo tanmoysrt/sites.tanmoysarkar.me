@@ -17,6 +17,19 @@
   li { margin-bottom: 6px; }
   .muted, figcaption { color: var(--muted); }
   a { color: var(--accent); }
+  .quad { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 20px 0 26px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; }
+  .card.good { border-color: #9fd3ad; background: #f3faf5; }
+  .card.big { border-color: #f0c08a; background: #fffaf2; }
+  .card h4 { margin: 0 0 6px; font-size: 15px; }
+  .card ul { margin: 4px 0; padding-left: 18px; font-size: 15px; }
+  .card .sub { margin: 8px 0 0; font-size: 14px; color: var(--muted); }
+  @media (max-width: 640px) { .quad { grid-template-columns: 1fr; } }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 13px; white-space: nowrap; }
+  .tag.lo { background: #e6f4ea; color: #1e6b34; }
+  .tag.md { background: #fff4e0; color: #8a5300; }
+  .tag.hi { background: #fde8e7; color: #a3261c; }
+  .tag.na { background: var(--soft); color: var(--muted); }
   pre { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; overflow-x: auto; font-size: 14px; line-height: 1.5; margin: 18px 0; }
   pre code { background: none; padding: 0; font-size: 1em; }
   code { font-family: var(--mono); font-size: 0.88em; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
@@ -40,16 +53,38 @@
 <p>Today a build takes 356 s on average. The pull and the bench setup on the app server take 173 s more. There are about 2,750 builds each day. This plan makes most builds reuse the work of earlier builds, and makes each push and pull move only the parts that changed.</p>
 
 <h2 id="goals">Goals</h2>
-<p>Each goal has one or more ideas. Each idea has a section below with the reason and the method.</p>
+<p>We want more cache hits, builds on the warm server, downloads in place of builds, no rebuild of the apps that did not change, fewer bytes to push and pull, smaller images, and more parallel work.</p>
+<p>Each idea below has a section with the reason and the method. The 4 boxes sort the ideas by effort and gain. The table gives the numbers behind each one.</p>
+<ul class="muted"><li><b>Effort:</b> Low means one part changes: Press, the agent or a config file. Medium means 2 parts change, or new storage. High means a new build design that must run next to the old build before we use it.</li>
+<li><b>Benefit</b> is an estimate from the production numbers in the last column.</li></ul>
+<div class="quad">
+<div class="card good"><h4>Low effort, high gain: do first</h4><ul>
+<li><a href="#scheduler">Builds go to the warm server</a></li><li><a href="#gc">Keep the build cache</a></li><li><a href="#wait">Wait a short time for the warm server</a></li></ul>
+<p class="sub">Medium effort, high gain, next:</p><ul>
+<li><a href="#archives">Asset archives, with frappe</a></li><li><a href="#same">The same input gives the same layer</a></li><li><a href="#js">JS packages out, with a keep-list</a></li></ul></div>
+<div class="card big"><h4>High effort, high gain: the main project</h4><ul>
+<li><a href="#dockerfile">A generated Dockerfile with a stage for each app</a></li><li><a href="#python">Python packages in parts of one lock</a></li><li><a href="#rebase">A new base without app rebuilds</a> (comes with the new Dockerfile)</li></ul></div>
+<div class="card"><h4>Low gain: when convenient</h4><ul>
+<li><a href="#clone">Parallel clones from a local mirror</a></li><li><a href="#skip">Skip the build when nothing changed</a></li><li><a href="#context">No tar of the build context</a></li></ul></div>
+<div class="card"><h4>Gain not known: measure first</h4><ul>
+<li><a href="#pull">Faster pulls on the app server</a></li><li><a href="#runtime">A base without compilers</a></li></ul></div>
+</div>
 <div class="table"><table>
-<tr><th>Goal</th><th>Ideas</th></tr>
-<tr><td>Cache as much as possible</td><td><a href="#dockerfile">A stage for each part, keyed on its own inputs</a>. <a href="#same">The same input gives the same layer</a>. <a href="#gc">Keep the build cache</a>.</td></tr>
-<tr><td>Send each build to the server that has its cache</td><td><a href="#scheduler">Rendezvous hashing on the group</a>. <a href="#wait">Wait a short time for the warm server</a>.</td></tr>
-<tr><td>Download what we can, build the rest one time</td><td><a href="#archives">Asset archives: local, S3, then pilot's GitHub release</a>. <a href="#clone">A git mirror on each build server</a>.</td></tr>
-<tr><td>A change to one app never rebuilds the others</td><td><a href="#dockerfile">Independent app stages with <code>COPY --link</code></a>. <a href="#python">Python packages outside the app layers</a>. <a href="#rebase">A new base without app rebuilds</a>.</td></tr>
-<tr><td>Fewer bytes to push and pull</td><td><a href="#same">Same digests</a>. <a href="#python">Python parts</a>. <a href="#js">JS packages out</a>. <a href="#pull">Faster pulls</a>.</td></tr>
-<tr><td>Smaller images</td><td><a href="#js">The JS keep-list</a>. <a href="#runtime">A base without compilers</a>. zstd compression.</td></tr>
-<tr><td>Parallel work</td><td><a href="#dockerfile">Parallel stages</a>. <a href="#clone">Parallel clones</a>. <a href="#context">No tar of the build context</a>.</td></tr>
+<tr><th>Idea</th><th>Goal</th><th>Effort</th><th>Benefit</th><th>Why we think so</th></tr>
+<tr><td><a href="#scheduler">Send each build to the server that has its cache</a></td><td>Builds go to the warm server</td><td><span class="tag lo">Low</span></td><td><span class="tag lo">High</span></td><td>3,405 of 4,397 repeat builds ran on another server: median 290 s there, 159 s on the same server.</td></tr>
+<tr><td><a href="#gc">Keep the build cache</a></td><td>Caching</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>525 frappe layers a day missed the cache on the server that had built them.</td></tr>
+<tr><td><a href="#wait">Wait a short time for the warm server</a></td><td>Builds go to the warm server</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>Turns more of the 290 s builds into 159 s builds. A build waits 15 s on average today.</td></tr>
+<tr><td><a href="#clone">Parallel clones from a local mirror</a></td><td>Parallel work</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>The clone step takes 33 s on average.</td></tr>
+<tr><td><a href="#pull">Faster pulls on the app server</a></td><td>Fewer bytes, faster deploys</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Measure first</span></td><td>The pull and bench setup take 173 s on average. We have no split of this time yet.</td></tr>
+<tr><td><a href="#archives">Asset archives, with frappe</a></td><td>Download, build one time</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>The asset build is most of an app step. Uncached app steps cost 29 h a day for frappe and 21 h for hrms.</td></tr>
+<tr><td><a href="#same">The same input gives the same layer</a></td><td>Caching, fewer bytes</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>568 frappe layers a day were built before on another server. The push step takes 73 s on average.</td></tr>
+<tr><td><a href="#js">JS packages out, with a keep-list</a></td><td>Smaller images</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>frappe: 1,318 MB to about 135 MB. hrms: 1,071 MB to 0. crm: 545 MB to 0.</td></tr>
+<tr><td><a href="#context">No tar of the build context</a></td><td>Parallel work</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Low</span></td><td>Saves the tar and gzip time. Not measured.</td></tr>
+<tr><td><a href="#runtime">A base without compilers</a></td><td>Smaller images</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Measure first</span></td><td>Each image has <code>build-essential</code> and <code>-dev</code> packages.</td></tr>
+<tr><td><a href="#dockerfile">A generated Dockerfile with a stage for each app</a></td><td>One app never rebuilds others, parallel work</td><td><span class="tag hi">High</span></td><td><span class="tag lo">Highest</span></td><td>The app step takes 163 s of each build, and 19% is cached. 88% of the apps in a repeat build did not change.</td></tr>
+<tr><td><a href="#python">Python packages in 2 to 4 parts of one lock</a></td><td>Fewer bytes</td><td><span class="tag hi">High</span></td><td><span class="tag lo">High</span></td><td>frappe's 1,362 MB of Python packages move with each frappe commit today.</td></tr>
+<tr><td><a href="#rebase">A new base without app rebuilds</a></td><td>One app never rebuilds others</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>Low effort once the new Dockerfile exists. Rare, but each base change rebuilds every group today.</td></tr>
+<tr><td><a href="#skip">Skip the build when nothing changed</a></td><td>Caching</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>About 5% of builds: 171 a day had the same apps and commits as another build.</td></tr>
 </table></div>
 <p><code>bench get-app</code> is not used in the new build. Press writes the steps itself, and pilot's asset archives are the model for the assets.</p>
 
