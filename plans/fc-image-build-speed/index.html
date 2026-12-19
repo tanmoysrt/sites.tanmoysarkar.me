@@ -39,6 +39,20 @@
 <p>Frappe Cloud builds a Docker image for each deploy of a bench group. A build server makes the image and pushes it to a registry. Each app server that runs the bench then pulls the image.</p>
 <p>Today a build takes 356 s on average. The pull and the bench setup on the app server take 173 s more. There are about 2,750 builds each day. This plan makes most builds reuse the work of earlier builds, and makes each push and pull move only the parts that changed.</p>
 
+<h2 id="goals">Goals</h2>
+<p>Each goal has one or more ideas. Each idea has a section below with the reason and the method.</p>
+<div class="table"><table>
+<tr><th>Goal</th><th>Ideas</th></tr>
+<tr><td>Cache as much as possible</td><td><a href="#dockerfile">A stage for each part, keyed on its own inputs</a>. <a href="#same">The same input gives the same layer</a>. <a href="#gc">Keep the build cache</a>.</td></tr>
+<tr><td>Send each build to the server that has its cache</td><td><a href="#scheduler">Rendezvous hashing on the group</a>. <a href="#wait">Wait a short time for the warm server</a>.</td></tr>
+<tr><td>Download what we can, build the rest one time</td><td><a href="#archives">Asset archives: local, S3, then pilot's GitHub release</a>. <a href="#clone">A git mirror on each build server</a>.</td></tr>
+<tr><td>A change to one app never rebuilds the others</td><td><a href="#dockerfile">Independent app stages with <code>COPY --link</code></a>. <a href="#python">Python packages outside the app layers</a>. <a href="#rebase">A new base without app rebuilds</a>.</td></tr>
+<tr><td>Fewer bytes to push and pull</td><td><a href="#same">Same digests</a>. <a href="#python">Python parts</a>. <a href="#js">JS packages out</a>. <a href="#pull">Faster pulls</a>.</td></tr>
+<tr><td>Smaller images</td><td><a href="#js">The JS keep-list</a>. <a href="#runtime">A base without compilers</a>. zstd compression.</td></tr>
+<tr><td>Parallel work</td><td><a href="#dockerfile">Parallel stages</a>. <a href="#clone">Parallel clones</a>. <a href="#context">No tar of the build context</a>.</td></tr>
+</table></div>
+<p><code>bench get-app</code> is not used in the new build. Press writes the steps itself, and pilot's asset archives are the model for the assets.</p>
+
 <h2>The problem</h2>
 <p>The image has one layer for each app, in a chain. Each layer sits on the layer before it. When frappe gets a new commit, BuildKit rebuilds the frappe layer and every app layer above it. The build server then pushes all of them again, and the app server pulls all of them again.</p>
 <figure>
@@ -48,6 +62,7 @@
 <ul>
 <li>In one day, the frappe layer missed the cache in 1,539 of 3,245 builds. 568 of these builds were done before on another build server. 525 were done before on the same server, but the cache was gone or the two builds ran at the same time.</li>
 <li>A build pushes a median of 2.4 GB, before compression. When the frappe layer changes, it alone is 2.8 GB.</li>
+<li>Most builds change one app. In one day, 2,020 builds were repeat builds of a group. They had 19,245 apps, and only 2,379 of them (12%) changed. 1,624 of these builds changed exactly one app. But the chain rebuilds every app after the changed one.</li>
 <li>Only 23% of repeat builds of a group run on the server that built the group last time. Those builds take a median of 159 s. On another server they take 290 s.</li>
 </ul>
 
@@ -261,6 +276,41 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 </ul>
 <p>A miss on another server is cheap, because asset archives and the uv and yarn caches are local. We do not plan a shared disk for the BuildKit cache, one central build server, or a full cache export on each build. Each of these moves more bytes, or adds a single point of failure.</p>
 
+<h2 id="more">More ideas</h2>
+<p>These ideas are smaller. Most of them work on today's Dockerfile too.</p>
+
+<h3 id="gc">Keep the build cache</h3>
+<p><b>Why.</b> In one day, 525 frappe layers missed the cache on the same server that had built them before. The build servers run <code>docker system prune -af --filter until=10h</code> when the disk is 90% full. That removes all build cache older than 10 hours, also the base and the frappe layers that most builds use.</p>
+<p><b>How.</b> Stop the full prune for the build cache. Set the <a href="https://docs.docker.com/build/cache/garbage-collection/">build garbage collection</a> of the builder in <code>daemon.json</code>: a size limit, and remove the cache that was not used for the longest time first. The cache that many builds use stays, and old one-time layers go first.</p>
+
+<h3 id="wait">Wait a short time for the warm server</h3>
+<p><b>Why.</b> A repeat build on the same server takes a median of 159 s. On another server it takes 290 s. Today a build waits 15 s on average before it starts.</p>
+<p><b>How.</b> When the first server in the hash order is full, the build waits for it for a short time, such as 60 s. Then it goes to the next server in the hash order, not to the least loaded server. The second server is also warm for the groups that moved there before.</p>
+
+<h3 id="clone">Clone in parallel, from a local mirror</h3>
+<p><b>Why.</b> The clone step takes 33 s on average. The agent clones the apps one after another, and each clone of a new commit gets the files from GitHub again.</p>
+<p><b>How.</b> The build server keeps a bare mirror of each repository. A new commit needs only <code>git fetch</code> of the new objects. Then the agent writes the files of the commit from the mirror. The agent does this for all apps at the same time.</p>
+
+<h3 id="context">Do not tar the build context</h3>
+<p><b>Why.</b> Today the agent makes a gzip tar of the whole build context and sends it to the build on stdin. That takes CPU and time, and BuildKit cannot see which files changed.</p>
+<p><b>How.</b> Give each app as a <a href="https://docs.docker.com/reference/cli/docker/buildx/build/#build-context">named build context</a>: <code>--build-context hrms=/path/to/hrms</code>. The Dockerfile uses <code>COPY --link --from=hrms . /bench/apps/hrms</code>. BuildKit reads the folders directly and computes the cache key from the files.</p>
+
+<h3 id="runtime">A base without compilers</h3>
+<p><b>Why.</b> The base installs <code>build-essential</code> and <code>-dev</code> packages. They are needed only when a Python package builds from source, but each image keeps them.</p>
+<p><b>How.</b> Use 2 bases. The build base has the compilers, and the Python and asset stages run on it. The runtime base has only what the bench needs to run, and the final image starts from it. We measure the saving first, because many groups install system packages of their own.</p>
+
+<h3 id="rebase">A new base without app rebuilds</h3>
+<p><b>Why.</b> A change to the base, such as a security update of a system package, changes the first layer. Today every layer above it is built again, for every group.</p>
+<p><b>How.</b> The app and Python layers are added with <code>COPY --link</code>, so they do not depend on the base. BuildKit reuses them on the new base, and only the base layer moves. This is true only for layers that do not use files of the base, so the Python parts still use the new base when the Python version changes.</p>
+
+<h3 id="pull">Faster pulls on the app server</h3>
+<p><b>Why.</b> The new image has more layers, and each is smaller. The app server pulls 5 layers at a time today.</p>
+<p><b>How.</b> Raise <code>max-concurrent-downloads</code> in <code>daemon.json</code>, for example to 10. zstd layers also unpack faster than gzip layers. The bench setup then must stop the copy of <code>node_modules</code>: the copy follows the asset links into them.</p>
+
+<h3 id="skip">Skip the build when nothing changed</h3>
+<p><b>Why.</b> 120 repeat builds in one day had no app change, and 171 builds had the same apps and commits as another build that day.</p>
+<p><b>How.</b> Press computes one key from all inputs: the apps and commits, the packages, the environment variables and the base. If an image with the same key exists, the deploy uses it. The gain is small, about 5% of builds, so this comes last.</p>
+
 <h2 id="risks">The cost and the risks</h2>
 <h3>A Python lock for all apps can fail</h3>
 <p>Today the apps install one after another. When two apps need different versions of a package, the last app wins, and nothing fails. A lock for all apps turns that into a build failure for a group that deploys today. When the lock fails, the build installs the apps one after another, as today, and logs the conflict.</p>
@@ -279,15 +329,17 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <tr><td><code>node_modules</code></td><td>In the image</td><td>Only in build stages. The image gets a keep-list</td></tr>
 <tr><td>File times</td><td>Clone and build time</td><td>One fixed time, so the same input gives the same digest</td></tr>
 <tr><td>Push</td><td>dockerd loads the image, then the SDK pushes it with gzip</td><td>BuildKit pushes it with zstd and fixed file times</td></tr>
-<tr><td>App code</td><td>The agent clones it and sends a tar on stdin</td><td>Later: BuildKit gets it from git by commit</td></tr>
+<tr><td>App code</td><td>The agent clones each app in turn and sends a tar on stdin</td><td>Parallel clones from a local mirror, given as named contexts</td></tr>
+<tr><td>Build cache cleanup</td><td><code>docker system prune -af</code> at 90% disk</td><td>Builder garbage collection with a size limit</td></tr>
+<tr><td>Base</td><td>One base with compilers</td><td>A build base and a runtime base</td></tr>
 </table></div>
 
 <h2>Order of work</h2>
 <ol>
 <li><b>Measure.</b> Run test builds on one server for each CPU type, for the cases in Tests below, with 3 real groups. Write down the time, the bytes pushed and pulled, and the size of each layer.</li>
-<li><b>Quick wins on today's Dockerfile.</b> Cache-aware scheduling, asset archives with frappe, and the BuildKit push. Each has its own setting, so it can be turned off. Compare the cache hits, the build time and the bytes pushed with step 1.</li>
+<li><b>Quick wins on today's Dockerfile.</b> Cache-aware scheduling, builder garbage collection, parallel clones, asset archives with frappe, and the BuildKit push. Each has its own setting, so it can be turned off. Compare the cache hits, the build time and the bytes pushed with step 1.</li>
 <li><b>The new Dockerfile.</b> Generate one stage for each app. First run it next to the old build and compare the files of both images. Then turn it on for each group.</li>
-<li><b>Smaller sources.</b> Get app code from git in BuildKit, and stop the copy of <code>node_modules</code> on the app server when it sets up a bench.</li>
+<li><b>Smaller images.</b> The JS keep-list, the runtime base, and faster pulls on the app servers.</li>
 </ol>
 
 <h2>Tests</h2>
@@ -321,6 +373,8 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <li><a href="https://git.uninsane.org/colin/nixpkgs/commit/8adaae2df21852806782e659947bd7e3ff86eee5">Layer limit near 125</a></li>
 <li><a href="https://en.wikipedia.org/wiki/Rendezvous_hashing">Rendezvous hashing</a></li>
 <li><a href="https://docs.docker.com/build/building/multi-stage/">Multi-stage builds</a></li>
+<li><a href="https://docs.docker.com/build/cache/garbage-collection/">Build garbage collection</a></li>
+<li><a href="https://docs.docker.com/reference/cli/docker/buildx/build/#build-context">Named build contexts</a></li>
 <li><a href="https://docs.astral.sh/uv/pip/compile/">uv: lock with preferences from an existing file</a></li>
 <li><a href="https://github.com/moby/buildkit/blob/master/docs/build-repro.md">BuildKit reproducible builds and <code>SOURCE_DATE_EPOCH</code></a></li>
 <li><a href="https://docs.python.org/3/library/py_compile.html">Python hash-based <code>.pyc</code> with <code>SOURCE_DATE_EPOCH</code></a></li>
