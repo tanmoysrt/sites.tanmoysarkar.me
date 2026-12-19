@@ -17,6 +17,8 @@
   li { margin-bottom: 6px; }
   .muted, figcaption { color: var(--muted); }
   a { color: var(--accent); }
+  pre { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; overflow-x: auto; font-size: 14px; line-height: 1.5; margin: 18px 0; }
+  pre code { background: none; padding: 0; font-size: 1em; }
   code { font-family: var(--mono); font-size: 0.88em; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
   .table { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 12px 0; }
@@ -59,14 +61,17 @@
 <tr><td>erpnext</td><td class="n">217 MB</td><td class="n">34 MB</td><td class="n">few</td></tr>
 </table></div>
 <p class="muted">Measured on a laptop with the public apps at a recent commit. hrms has 3 frontends, and each has its own node_modules.</p>
-<p><code>node_modules</code> are needed only to build the assets. The site serves the built files, not <code>node_modules</code>. The Python packages are large because of a few of them: pyarrow, opencv, plutoprint, litellm and onnxruntime.</p>
+<p>Most of <code>node_modules</code> is needed only to build the assets. The site serves the built files. A few packages are used at runtime, see <a href="#js">JS packages</a>. The Python packages are large because of a few of them: pyarrow, opencv, plutoprint, litellm and onnxruntime.</p>
 
 <h2>The design</h2>
-<p>Three changes work together.</p>
+<p>Six changes work together. Each has its own section below, with the reason and the method.</p>
 <ol>
-<li><b>One layer for each part.</b> Each app gets a layer for its code and a layer for its assets. The Python packages get 2 to 4 layers. <code>node_modules</code> stay out of the image. Each layer is added with <code>COPY --link</code>, so it does not depend on the layers below it.</li>
-<li><b>The same input gives the same layer.</b> BuildKit sets all file times to one fixed value and pushes the image itself. Two builds of the same commit, on two servers, give the same layer digest. The registry and the app servers already have that layer, so it does not move.</li>
-<li><b>Assets come from archives.</b> The assets of each app are built once for each commit. The archive stays on the build server and in S3, and later builds use it.</li>
+<li><b><a href="#dockerfile">A generated Dockerfile</a>.</b> Each app gets its own stages, and the stages run in parallel. Each layer is added with <code>COPY --link</code>, so it does not depend on the layers below it.</li>
+<li><b><a href="#python">Python packages in 2 to 4 layers</a>.</b> One lock decides all versions. Each layer holds a different part of the lock.</li>
+<li><b><a href="#js">JS packages out of the image</a>.</b> Only a small keep-list that runs at runtime goes in.</li>
+<li><b><a href="#same">The same input gives the same layer</a>.</b> Two builds of the same commit, on two servers, give the same layer digest. The registry and the app servers already have that layer, so it does not move.</li>
+<li><b><a href="#archives">Assets come from archives</a>.</b> The assets of each app are built once for each commit, and later builds use the archive.</li>
+<li><b><a href="#scheduler">Builds go to the warm server</a>.</b> Each group builds on the server that has its cache.</li>
 </ol>
 <figure>
   <img src="after.png" alt="New design: frappe has a new commit. Only the frappe source and frappe assets layers are new; the assets come from an archive. About 200 MB, an estimate, goes to the registry. Base, Python packages, erpnext, hrms and crm are reused. The app server already has the rest.">
@@ -90,10 +95,140 @@
 <li><code>apps.txt</code> keeps the group order, because hooks follow that order.</li>
 <li><code>required_apps</code> only decides which other app sources an asset build can see. It does not change the order of the apps.</li>
 <li>The image has about 20 to 30 layers. Docker refuses an image with more than about 125 layers, so one layer for each Python package is not possible.</li>
-<li>The final image keeps the production JS packages of frappe, because the realtime server runs on node.</li>
+<li>The final image keeps only the JS packages that run at runtime, such as socket.io for the realtime server.</li>
 </ul>
 
-<h2>Asset archives</h2>
+<h2 id="dockerfile">The generated Dockerfile</h2>
+<h3>Why</h3>
+<p>Today each app runs <code>bench get-app</code> in one <code>RUN</code> step. That step gets the code, installs the Python packages and the JS packages, and builds the assets. So all of it is one layer. The apps install one after another, and each layer sits on the layer before it. A change in one app rebuilds every app after it in the list.</p>
+<p>This app step takes 163 s of each build on average, and only 19% of these steps come from the cache.</p>
+<h3>How</h3>
+<p>Press writes the Dockerfile from the group, as it does today from a template, but it does not call <code>bench get-app</code>. For each app it writes 3 stages. A stage is a small build of its own, with its own inputs and its own cache key.</p>
+<ul>
+<li><b>Source:</b> the app code at its commit. The key is the commit.</li>
+<li><b>JS packages:</b> <code>yarn install</code> with only the <code>package.json</code> and lockfiles of the app. The key is the lockfiles, so a code change does not install the packages again.</li>
+<li><b>Assets:</b> builds the assets of the app, or takes them from the <a href="#archives">archive</a>. It can see the source and JS packages of frappe and of the apps in <code>required_apps</code>, and nothing else.</li>
+</ul>
+<p>The last stage starts from the base and adds the layers of each app with <code>COPY --link</code>, in the order of <code>apps.txt</code>. A small step at the end writes <code>apps.txt</code> and <code>assets.json</code>, because all apps share these 2 files.</p>
+<figure>
+  <img src="stages.png" alt="Generated Dockerfile: from the base, the app stages (frappe, erpnext, hrms, each with code and assets) and the Python stages run in parallel. Their layers go into the image in group order.">
+  <figcaption>Stages that do not depend on each other run at the same time.</figcaption>
+</figure>
+<pre><code># A sketch. Press writes one block like this for each app.
+FROM base AS src-hrms
+COPY --link apps/hrms /bench/apps/hrms
+
+FROM base AS js-hrms
+COPY --link lockfiles/hrms/ /bench/apps/hrms/
+RUN --mount=type=cache,target=/home/frappe/.cache/yarn \
+    cd /bench/apps/hrms &amp;&amp; yarn install --frozen-lockfile
+
+FROM base AS assets-hrms
+COPY --link --from=src-frappe /bench/apps/frappe /bench/apps/frappe
+COPY --link --from=js-frappe  /bench/apps/frappe /bench/apps/frappe
+COPY --link --from=src-hrms   /bench/apps/hrms   /bench/apps/hrms
+COPY --link --from=js-hrms    /bench/apps/hrms   /bench/apps/hrms
+RUN build-app-assets hrms /out    # writes only the built files
+
+FROM base AS final
+COPY --link --from=py-core     /out/ /bench/env/
+COPY --link --from=src-frappe  /bench/apps/frappe /bench/apps/frappe
+COPY --link --from=src-hrms    /bench/apps/hrms   /bench/apps/hrms
+COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
+<h3>Why it works</h3>
+<ul>
+<li>BuildKit makes a graph of the stages. It runs at the same time all stages that do not wait for each other. So the apps install in parallel, up to the CPU limit of the server.</li>
+<li><code>required_apps</code> adds edges only to the asset stages: an asset stage waits for the stages of the apps it requires. If <code>required_apps</code> makes a loop, Press stops with a clear error before the build.</li>
+<li>With <code>COPY --link</code>, a layer does not depend on the layers below it. When erpnext changes, the hrms layers keep their digest, and BuildKit does not build them again.</li>
+<li>The agent puts only lockfiles in <code>lockfiles/&lt;app&gt;/</code>. So the JS stage sees no code, and a code change keeps its cache.</li>
+</ul>
+
+<h2 id="python">Python packages: one lock, separate layers</h2>
+<h3>Why</h3>
+<p>The Python packages of frappe alone are 1,362 MB. Today they are in the frappe layer, and the packages of each app are in its app layer. A new frappe commit moves all of them again, also when no package changed.</p>
+<p>One layer for each package is not possible. frappe has about 440 packages, and Docker refuses an image with more than about 125 layers. Many small layers are also slower to pull, because each layer is one more request.</p>
+<h3>How a merge works</h3>
+<p>A merge with <code>COPY --link</code> puts the layers on top of each other. It joins the files of all layers. If two layers have the same path, the higher layer wins. The merge does not know about package versions.</p>
+<p>So the merge can make a broken image without an error. Suppose erpnext installs <code>pandas 2.1</code> in its layer, and hrms installs <code>pandas 2.2</code> in its own layer. After the merge, some files are from 2.1 and some are from 2.2, and the metadata of both versions is there.</p>
+<p>To merge safely, the versions must be decided before the build, and no 2 layers can write the same file.</p>
+<figure>
+  <img src="merge.png" alt="Python layers: from a base with an empty env, 3 stages install core (frappe pins), common (shared) and rest (this group). The 3 layers stack into the final env, with no file twice.">
+  <figcaption>Each part has different packages, so the stack has no file twice.</figcaption>
+</figure>
+<h3>How</h3>
+<ol>
+<li><b>Resolve once.</b> Before the build, <code>uv pip compile</code> makes one lock for all apps of the group. It has one version of each package. uv uses the versions of an existing lock as preferences. So we give it frappe's lock, and most groups get the same versions.</li>
+<li><b>Divide the lock into parts.</b> Each package goes into exactly one part:
+  <ul>
+  <li><b>core:</b> the packages of frappe's lock, large and stable. Thousands of groups share this layer.</li>
+  <li><b>common:</b> packages that many groups use, such as the ones of erpnext.</li>
+  <li><b>rest:</b> what is left for this group.</li>
+  </ul></li>
+<li><b>Install each part as its own files.</b> <code>uv pip install --no-deps --prefix /out -r core.txt</code> writes only the new files, into <code>/out</code>. Then <code>COPY --link --from=py-core /out/ /bench/env/</code> adds only those files to the env.</li>
+<li><b>Install the apps without dependencies.</b> <code>uv pip install --no-deps -e apps/&lt;app&gt;</code> writes only a small link file for each app. Each app has a different file name, so they do not overlap.</li>
+<li><b>Key each part on its inputs:</b> the exact package list with versions and hashes, the base digest and the Python version.</li>
+<li><b>Check for overlap.</b> If 2 parts write the same path, the build stops. A wrong split shows at build time, not in production.</li>
+</ol>
+<h3>Result</h3>
+<ul>
+<li>A new frappe commit with the same packages moves no Python bytes.</li>
+<li>A group that adds one package changes only the rest part.</li>
+<li>A new frappe release that changes its lock changes the core part, one time, for all groups on that release.</li>
+</ul>
+<p>If the lock fails, because 2 apps need versions that do not agree, the build installs the apps one after another, as today, and logs the conflict. See <a href="#risks">the risks</a>.</p>
+
+<h2 id="js">JS packages: out of the image, with a keep-list</h2>
+<h3>Why</h3>
+<p>The <code>node_modules</code> folders are the largest part of most app layers: 1,318 MB for frappe, 1,071 MB for hrms and 545 MB for crm. They are in the same layer as the code, so they move with each commit. The app server also copies them when it sets up a bench.</p>
+<p>But a few packages do run at runtime. So we cannot remove all of them.</p>
+<h3>What runs at runtime</h3>
+<p>Pilot keeps all <code>node_modules</code>. It links <code>&lt;app&gt;/public/node_modules</code> to <code>&lt;app&gt;/node_modules</code>, as <code>bench build</code> does, so <code>/assets/&lt;app&gt;/node_modules/...</code> works. We scanned 13 common apps. None of them has a committed symlink into <code>node_modules</code>. We found these runtime uses:</p>
+<div class="table"><table>
+<tr><th>Use</th><th>How it uses the packages</th><th>Keep</th></tr>
+<tr><td>Gantt view, Code field, raw print, image viewer, barcode scan</td><td>frappe's desk loads <code>/assets/frappe/node_modules/&lt;pkg&gt;</code></td><td>frappe-gantt, ace-builds, qz-tray, js-sha256, photoswipe, html5-qrcode</td></tr>
+<tr><td>BOM 3D viewer</td><td>erpnext loads <code>/assets/erpnext/node_modules/occt-import-js</code></td><td>occt-import-js</td></tr>
+<tr><td>Realtime server</td><td>node runs <code>frappe/realtime</code> and each app's <code>realtime/handlers.js</code></td><td>socket.io, cookie</td></tr>
+<tr><td>Website Theme save</td><td>node runs <code>generate_bootstrap_theme.js</code>. Sass searches the <code>node_modules</code> of all apps.</td><td>sass, and the packages that have SCSS</td></tr>
+<tr><td>Wiki share image</td><td>node renders it. Without the packages, wiki uses a fallback.</td><td>satori, resvg</td></tr>
+<tr><td>Studio app publish</td><td>runs <code>yarn build-studio-app</code></td><td>Studio's whole frontend</td></tr>
+</table></div>
+<h3>How</h3>
+<p>The build stages keep all <code>node_modules</code>. The final image gets only a keep-list for each app, in a layer of its own, keyed on the lockfiles. The keep-list is:</p>
+<ol>
+<li>The packages that the app's source or built files name in <code>/assets/&lt;app&gt;/node_modules/&lt;pkg&gt;</code>. A scan finds these.</li>
+<li>The packages that the node scripts on the server load, with their dependencies. The scan starts from a known list: the realtime files, the theme script, and the wiki image script.</li>
+<li>The packages with SCSS that a Website Theme can import, and sass.</li>
+<li>If the scan finds a <code>node_modules</code> reference that it cannot read, it keeps the whole <code>node_modules</code> of that app. A wrong keep-list costs bytes, not a broken page.</li>
+</ol>
+<div class="table"><table>
+<tr><th>App</th><th class="n">node_modules today</th><th class="n">Keep-list</th></tr>
+<tr><td>frappe, without Studio</td><td class="n">1,318 MB</td><td class="n">about 135 MB</td></tr>
+<tr><td>erpnext</td><td class="n">34 MB</td><td class="n">12 MB</td></tr>
+<tr><td>hrms</td><td class="n">1,071 MB</td><td class="n">0 found</td></tr>
+<tr><td>crm</td><td class="n">545 MB</td><td class="n">0 found</td></tr>
+</table></div>
+<p class="muted">Measured for frappe and erpnext on version-16 with all dependencies of each kept package. The frappe number has 63 MB for the URL and realtime packages, and up to 70 MB for the theme. Studio's frontend is 443 MB more.</p>
+<p>A patch build runs <code>bench build</code> in the container, which needs all <code>node_modules</code>. So a patch build of a new image uses the asset archive of the new commit instead.</p>
+
+<h2 id="same">The same input gives the same layer</h2>
+<h3>Why</h3>
+<p>In one day, 568 frappe layers missed the cache, but another build server had built the same commit before. If those layers had the same digest, the registry and many app servers would have them already. The build would still run, but the push and the pull would skip them.</p>
+<p>Today the digest changes for the same code. A layer is a tar file, and the tar has the time of each file. Git writes the clone time to each file, and the build writes the build time to each built file. So 2 builds of the same commit give 2 different layers.</p>
+<p>The registry already skips layers that it has. In a sample of 149 builds, it got 2,355 layers, and skipped 3,368 that it had. The goal is to make more layers fall into the second group.</p>
+<h3>How</h3>
+<ul>
+<li>Set <code>SOURCE_DATE_EPOCH</code> to one fixed time, and export with <code>rewrite-timestamp=true</code>. BuildKit then sets the times of new files to that value, so the tar is the same.</li>
+<li>Python writes hash-based <code>.pyc</code> files when <code>SOURCE_DATE_EPOCH</code> is set. So the compiled files are also the same.</li>
+<li>BuildKit pushes the image itself, with <code>push=true</code> and zstd compression. Today dockerd loads the image and then the SDK pushes it, which compresses each layer again. The push step takes 73 s on average.</li>
+</ul>
+<pre><code>docker buildx build \
+  --build-arg SOURCE_DATE_EPOCH=0 \
+  --output type=image,name=$IMAGE,push=true,compression=zstd,rewrite-timestamp=true \
+  .</code></pre>
+<p>The built assets come from archives, so they are the same bytes in each build. For an asset stage that builds, we check that 2 builds give the same files before we trust its digest.</p>
+
+
+<h2 id="archives">Asset archives</h2>
 <p><a href="https://github.com/frappe/pilot/blob/develop/docs/prebuilt-assets.md">Pilot</a> already builds app assets as one archive for each commit. The archive is <code>&lt;app&gt;-&lt;commit&gt;.tar.gz</code>, with a <code>.sha256</code> file. A <code>manifest.json</code> in it lists the paths in the archive and the app's entries of <code>assets.json</code>. We use the same format.</p>
 <p>The agent finds the archive of each app before BuildKit starts, so the build itself needs no network.</p>
 <ol>
@@ -112,7 +247,7 @@
 <li>When <a href="https://github.com/frappe/frappe/pull/49270">frappe#49270</a> reaches the release branches, each app builds its own page islands. Then they go in the app archive, and the shared stage goes away.</li>
 </ul>
 
-<h2>Cache across build servers</h2>
+<h2 id="scheduler">Cache across build servers</h2>
 <p>The cheapest byte is the one that does not move. So the build should go to the server that already has the cache.</p>
 <figure>
   <img src="sched.png" alt="Cache-aware scheduling: the scheduler ranks the build servers for each group by a hash. Groups A and C go to server 1, which has their cache. Group B goes to server 2.">
@@ -126,13 +261,13 @@
 </ul>
 <p>A miss on another server is cheap, because asset archives and the uv and yarn caches are local. We do not plan a shared disk for the BuildKit cache, one central build server, or a full cache export on each build. Each of these moves more bytes, or adds a single point of failure.</p>
 
-<h2>The cost and the risks</h2>
+<h2 id="risks">The cost and the risks</h2>
 <h3>A Python lock for all apps can fail</h3>
 <p>Today the apps install one after another. When two apps need different versions of a package, the last app wins, and nothing fails. A lock for all apps turns that into a build failure for a group that deploys today. When the lock fails, the build installs the apps one after another, as today, and logs the conflict.</p>
 <h3>An asset build can need more than its app</h3>
 <p>The asset build uses frappe's build tools, and a frontend can import from the apps it requires. The archive key is the app commit and the frappe major version, as pilot and the Press store use today. Before any group uses the new Dockerfile, a test build makes both images and compares their files.</p>
-<h3>Some code can need node_modules at runtime</h3>
-<p>We found no frappe file that serves from <code>node_modules</code>. A patch build runs <code>bench build</code> in the container, so it must use the archive of the new commit. We must still check the other common apps.</p>
+<h3>The keep-list can miss a package</h3>
+<p>An app can load a package in a way that the scan does not see, such as a path that the code builds at runtime. Then a page fails to load a file. To find this early, a test bench of each common app opens its main pages and checks for 404 errors on <code>/assets/*/node_modules/</code>. The scan keeps the whole folder when it is not sure.</p>
 
 <h2>Changes</h2>
 <div class="table"><table>
@@ -140,8 +275,9 @@
 <tr><td>Scheduler</td><td>The least loaded server</td><td>The group's server by hash, else the least loaded</td></tr>
 <tr><td>Asset store</td><td>Skips frappe. Only public groups upload. Finds files by time</td><td>Includes frappe. Trusted builds upload. Pilot format with a manifest</td></tr>
 <tr><td>Dockerfile</td><td>One layer for each app, in a chain</td><td>One stage for each app, added with <code>COPY --link</code></td></tr>
-<tr><td>Python packages</td><td>In the frappe layer and each app layer</td><td>2 to 4 layers, each keyed on a part of one lock</td></tr>
-<tr><td><code>node_modules</code></td><td>In the image</td><td>Only in build stages. frappe keeps its production packages</td></tr>
+<tr><td>Python packages</td><td>In the frappe layer and each app layer</td><td>2 to 4 layers, each a different part of one lock</td></tr>
+<tr><td><code>node_modules</code></td><td>In the image</td><td>Only in build stages. The image gets a keep-list</td></tr>
+<tr><td>File times</td><td>Clone and build time</td><td>One fixed time, so the same input gives the same digest</td></tr>
 <tr><td>Push</td><td>dockerd loads the image, then the SDK pushes it with gzip</td><td>BuildKit pushes it with zstd and fixed file times</td></tr>
 <tr><td>App code</td><td>The agent clones it and sends a tar on stdin</td><td>Later: BuildKit gets it from git by commit</td></tr>
 </table></div>
@@ -168,7 +304,8 @@
 
 <h2>Open questions</h2>
 <ul>
-<li>Which apps use node at runtime, or import from apps that are not in <code>required_apps</code>?</li>
+<li>Do we let Studio build apps on the app server? If yes, the image keeps 443 MB of Studio's packages.</li>
+<li>Which apps import from apps that are not in <code>required_apps</code>?</li>
 <li>Does the image need the full <code>.git</code> folder of each app? frappe reads the branch and the commit from it.</li>
 <li>Which Docker version runs on the app servers? zstd layers need a recent one.</li>
 <li>How often does each part of the Python lock change? This decides the Python layers.</li>
@@ -183,6 +320,10 @@
 <li><a href="https://docs.docker.com/build/exporters/image-registry/">BuildKit image exporter: compression and <code>rewrite-timestamp</code></a></li>
 <li><a href="https://git.uninsane.org/colin/nixpkgs/commit/8adaae2df21852806782e659947bd7e3ff86eee5">Layer limit near 125</a></li>
 <li><a href="https://en.wikipedia.org/wiki/Rendezvous_hashing">Rendezvous hashing</a></li>
+<li><a href="https://docs.docker.com/build/building/multi-stage/">Multi-stage builds</a></li>
+<li><a href="https://docs.astral.sh/uv/pip/compile/">uv: lock with preferences from an existing file</a></li>
+<li><a href="https://github.com/moby/buildkit/blob/master/docs/build-repro.md">BuildKit reproducible builds and <code>SOURCE_DATE_EPOCH</code></a></li>
+<li><a href="https://docs.python.org/3/library/py_compile.html">Python hash-based <code>.pyc</code> with <code>SOURCE_DATE_EPOCH</code></a></li>
 </ul>
 </main>
 </body>
