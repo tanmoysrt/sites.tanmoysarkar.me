@@ -78,11 +78,11 @@
 <tr><td><a href="#pull">Faster pulls on the app server</a></td><td>Fewer bytes, faster deploys</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Measure first</span></td><td>The pull and bench setup take 173 s on average. We have no split of this time yet.</td></tr>
 <tr><td><a href="#archives">Asset archives, with frappe</a></td><td>Download, build one time</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>The asset build is most of an app step. Uncached app steps cost 29 h a day for frappe and 21 h for hrms.</td></tr>
 <tr><td><a href="#same">The same input gives the same layer</a></td><td>Caching, fewer bytes</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>568 frappe layers a day were built before on another server. The push step takes 73 s on average.</td></tr>
-<tr><td><a href="#js">JS packages out, with a keep-list</a></td><td>Smaller images</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>frappe: 1,318 MB to about 135 MB. hrms: 1,071 MB to 0. crm: 545 MB to 0.</td></tr>
+<tr><td><a href="#js">JS packages out, with a keep-list</a></td><td>Smaller images</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>frappe: 1,318 MB to about 580 MB, with Studio. hrms: 1,071 MB to 0. crm: 545 MB to 0.</td></tr>
 <tr><td><a href="#context">No tar of the build context</a></td><td>Parallel work</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Low</span></td><td>Saves the tar and gzip time. Not measured.</td></tr>
 <tr><td><a href="#runtime">A base without compilers</a></td><td>Smaller images</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Measure first</span></td><td>Each image has <code>build-essential</code> and <code>-dev</code> packages.</td></tr>
 <tr><td><a href="#dockerfile">A generated Dockerfile with a stage for each app</a></td><td>One app never rebuilds others, parallel work</td><td><span class="tag hi">High</span></td><td><span class="tag lo">Highest</span></td><td>The app step takes 163 s of each build, and 19% is cached. 88% of the apps in a repeat build did not change.</td></tr>
-<tr><td><a href="#python">Python packages in 2 to 4 parts of one lock</a></td><td>Fewer bytes</td><td><span class="tag hi">High</span></td><td><span class="tag lo">High</span></td><td>frappe's 1,362 MB of Python packages move with each frappe commit today.</td></tr>
+<tr><td><a href="#python">Python packages in 2 parts of one lock</a></td><td>Fewer bytes</td><td><span class="tag hi">High</span></td><td><span class="tag lo">High</span></td><td>frappe's 1,362 MB of Python packages move with each frappe commit today.</td></tr>
 <tr><td><a href="#rebase">A new base without app rebuilds</a></td><td>One app never rebuilds others</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>Low effort once the new Dockerfile exists. Rare, but each base change rebuilds every group today.</td></tr>
 <tr><td><a href="#skip">Skip the build when nothing changed</a></td><td>Caching</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>About 5% of builds: 171 a day had the same apps and commits as another build.</td></tr>
 </table></div>
@@ -117,7 +117,7 @@
 <p>Six changes work together. Each has its own section below, with the reason and the method.</p>
 <ol>
 <li><b><a href="#dockerfile">A generated Dockerfile</a>.</b> Each app gets its own stages, and the stages run in parallel. Each layer is added with <code>COPY --link</code>, so it does not depend on the layers below it.</li>
-<li><b><a href="#python">Python packages in 2 to 4 layers</a>.</b> One lock decides all versions. Each layer holds a different part of the lock.</li>
+<li><b><a href="#python">Python packages in 2 layers</a>.</b> One lock decides all versions. One layer holds frappe's packages, and one holds the packages of the other apps.</li>
 <li><b><a href="#js">JS packages out of the image</a>.</b> Only a small keep-list that runs at runtime goes in.</li>
 <li><b><a href="#same">The same input gives the same layer</a>.</b> Two builds of the same commit, on two servers, give the same layer digest. The registry and the app servers already have that layer, so it does not move.</li>
 <li><b><a href="#archives">Assets come from archives</a>.</b> The assets of each app are built once for each commit, and later builds use the archive.</li>
@@ -202,18 +202,18 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <p>So the merge can make a broken image without an error. Suppose erpnext installs <code>pandas 2.1</code> in its layer, and hrms installs <code>pandas 2.2</code> in its own layer. After the merge, some files are from 2.1 and some are from 2.2, and the metadata of both versions is there.</p>
 <p>To merge safely, the versions must be decided before the build, and no 2 layers can write the same file.</p>
 <figure>
-  <img src="merge.png" alt="Python layers: from a base with an empty env, 3 stages install core (frappe pins), common (shared) and rest (this group). The 3 layers stack into the final env, with no file twice.">
+  <img src="merge.png" alt="Python layers: from a base with an empty env, 2 stages install core (frappe pins) and group (the packages of the other apps). The 2 layers stack into the final env, with no file twice.">
   <figcaption>Each part has different packages, so the stack has no file twice.</figcaption>
 </figure>
 <h3>How</h3>
 <ol>
 <li><b>Resolve once.</b> Before the build, <code>uv pip compile</code> makes one lock for all apps of the group. It has one version of each package. uv uses the versions of an existing lock as preferences. So we give it frappe's lock, and most groups get the same versions.</li>
-<li><b>Divide the lock into parts.</b> Each package goes into exactly one part:
+<li><b>Divide the lock into 2 parts.</b> Each package goes into exactly one part:
   <ul>
   <li><b>core:</b> the packages of frappe's lock, large and stable. Thousands of groups share this layer.</li>
-  <li><b>common:</b> packages that many groups use, such as the ones of erpnext.</li>
-  <li><b>rest:</b> what is left for this group.</li>
-  </ul></li>
+  <li><b>group:</b> all other packages of the group.</li>
+  </ul>
+  An app adds a dependency at most once a week, and a custom app less often. Most commits change only code. So the group part also stays the same for days. A third part, for packages that many groups share, is added only if a measurement shows that it saves bytes.</li>
 <li><b>Install each part as its own files.</b> <code>uv pip install --no-deps --prefix /out -r core.txt</code> writes only the new files, into <code>/out</code>. Then <code>COPY --link --from=py-core /out/ /bench/env/</code> adds only those files to the env.</li>
 <li><b>Install the apps without dependencies.</b> <code>uv pip install --no-deps -e apps/&lt;app&gt;</code> writes only a small link file for each app. Each app has a different file name, so they do not overlap.</li>
 <li><b>Key each part on its inputs:</b> the exact package list with versions and hashes, the base digest and the Python version.</li>
@@ -222,7 +222,7 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <h3>Result</h3>
 <ul>
 <li>A new frappe commit with the same packages moves no Python bytes.</li>
-<li>A group that adds one package changes only the rest part.</li>
+<li>A group that adds one package changes only the group part.</li>
 <li>A new frappe release that changes its lock changes the core part, one time, for all groups on that release.</li>
 </ul>
 <p>If the lock fails, because 2 apps need versions that do not agree, the build installs the apps one after another, as today, and logs the conflict. See <a href="#risks">the risks</a>.</p>
@@ -252,12 +252,12 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 </ol>
 <div class="table"><table>
 <tr><th>App</th><th class="n">node_modules today</th><th class="n">Keep-list</th></tr>
-<tr><td>frappe, without Studio</td><td class="n">1,318 MB</td><td class="n">about 135 MB</td></tr>
+<tr><td>frappe</td><td class="n">1,318 MB</td><td class="n">about 580 MB</td></tr>
 <tr><td>erpnext</td><td class="n">34 MB</td><td class="n">12 MB</td></tr>
 <tr><td>hrms</td><td class="n">1,071 MB</td><td class="n">0 found</td></tr>
 <tr><td>crm</td><td class="n">545 MB</td><td class="n">0 found</td></tr>
 </table></div>
-<p class="muted">Measured for frappe and erpnext on version-16 with all dependencies of each kept package. The frappe number has 63 MB for the URL and realtime packages, and up to 70 MB for the theme. Studio's frontend is 443 MB more.</p>
+<p class="muted">Measured for frappe and erpnext on version-16 with all dependencies of each kept package. The frappe number has 63 MB for the URL and realtime packages, up to 70 MB for the theme, and 443 MB for Studio's frontend. We keep Studio, so Studio can still publish apps on the app server. The rest of frappe's packages, such as flow's 476 MB, go.</p>
 <p>A patch build runs <code>bench build</code> in the container, which needs all <code>node_modules</code>. So a patch build of a new image uses the asset archive of the new commit instead.</p>
 
 <h2 id="same">The same input gives the same layer</h2>
@@ -350,7 +350,10 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <h3>A Python lock for all apps can fail</h3>
 <p>Today the apps install one after another. When two apps need different versions of a package, the last app wins, and nothing fails. A lock for all apps turns that into a build failure for a group that deploys today. When the lock fails, the build installs the apps one after another, as today, and logs the conflict.</p>
 <h3>An asset build can need more than its app</h3>
-<p>The asset build uses frappe's build tools, and a frontend can import from the apps it requires. The archive key is the app commit and the frappe major version, as pilot and the Press store use today. Before any group uses the new Dockerfile, a test build makes both images and compares their files.</p>
+<p>Today the assets of all apps build in one bench, where all apps of the group are present. frappe's build lets a file import from any app folder, and from the <code>node_modules</code> of any app. So an app can import from another app without listing it in <code>required_apps</code>, and today it works.</p>
+<p>In the new build, the asset stage of an app sees only frappe and the apps in <code>required_apps</code>. An import from any other app fails there. The archive also must not depend on other apps, because its key is only the app commit and the frappe major version, as in pilot and the Press store.</p>
+<p>We scanned 13 common apps: 26,831 imports. No app imports from an app that is not in its <code>required_apps</code>. But 6 frontends import <code>sites/common_site_config.json</code> to read the realtime port. The asset stage writes a fixed file, <code>{"webserver_port": 8000, "socketio_port": 9000}</code>, as pilot does. The code uses that port only when the page URL has a port, so a fixed value is safe.</p>
+<p>Custom apps can still import across apps. When an asset stage fails on an import that it cannot find, the build makes the assets of that app with all apps of the group present. That archive gets the commits of all apps in its key, and only that group uses it. Before any group uses the new Dockerfile, a test build makes both images and compares their files.</p>
 <h3>The keep-list can miss a package</h3>
 <p>An app can load a package in a way that the scan does not see, such as a path that the code builds at runtime. Then a page fails to load a file. To find this early, a test bench of each common app opens its main pages and checks for 404 errors on <code>/assets/*/node_modules/</code>. The scan keeps the whole folder when it is not sure.</p>
 
@@ -360,7 +363,7 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <tr><td>Scheduler</td><td>The least loaded server</td><td>The group's server by hash, else the least loaded</td></tr>
 <tr><td>Asset store</td><td>Skips frappe. Only public groups upload. Finds files by time</td><td>Includes frappe. Trusted builds upload. Pilot format with a manifest</td></tr>
 <tr><td>Dockerfile</td><td>One layer for each app, in a chain</td><td>One stage for each app, added with <code>COPY --link</code></td></tr>
-<tr><td>Python packages</td><td>In the frappe layer and each app layer</td><td>2 to 4 layers, each a different part of one lock</td></tr>
+<tr><td>Python packages</td><td>In the frappe layer and each app layer</td><td>2 layers, core and group, from one lock</td></tr>
 <tr><td><code>node_modules</code></td><td>In the image</td><td>Only in build stages. The image gets a keep-list</td></tr>
 <tr><td>File times</td><td>Clone and build time</td><td>One fixed time, so the same input gives the same digest</td></tr>
 <tr><td>Push</td><td>dockerd loads the image, then the SDK pushes it with gzip</td><td>BuildKit pushes it with zstd and fixed file times</td></tr>
@@ -371,6 +374,7 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 
 <h2>Order of work</h2>
 <ol>
+<li><b>Update Docker on the app servers</b> to a version that pulls zstd layers. This must be done before the BuildKit push uses zstd.</li>
 <li><b>Measure.</b> Run test builds on one server for each CPU type, for the cases in Tests below, with 3 real groups. Write down the time, the bytes pushed and pulled, and the size of each layer.</li>
 <li><b>Quick wins on today's Dockerfile.</b> Cache-aware scheduling, builder garbage collection, parallel clones, asset archives with frappe, and the BuildKit push. Each has its own setting, so it can be turned off. Compare the cache hits, the build time and the bytes pushed with step 1.</li>
 <li><b>The new Dockerfile.</b> Generate one stage for each app. First run it next to the old build and compare the files of both images. Then turn it on for each group.</li>
@@ -389,13 +393,13 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 </ul>
 <p>For each, compare the time, CPU, disk I/O, bytes pushed and bytes pulled on a clean app server and on one that already runs a similar bench.</p>
 
-<h2>Open questions</h2>
+<h2 id="decisions">Decisions</h2>
 <ul>
-<li>Do we let Studio build apps on the app server? If yes, the image keeps 443 MB of Studio's packages.</li>
-<li>Which apps import from apps that are not in <code>required_apps</code>?</li>
-<li>Does the image need the full <code>.git</code> folder of each app? frappe reads the branch and the commit from it.</li>
-<li>Which Docker version runs on the app servers? zstd layers need a recent one.</li>
-<li>How often does each part of the Python lock change? This decides the Python layers.</li>
+<li><b>Studio stays.</b> The image keeps Studio's 443 MB of JS packages, so Studio can still publish apps on the app server.</li>
+<li><b>A shallow clone is enough.</b> Each app keeps a <code>.git</code> folder with only its commit (depth 1), as today. frappe reads the branch and the commit from it.</li>
+<li><b>Docker on the app servers gets updated</b> to a version that pulls zstd layers, before the BuildKit push uses zstd.</li>
+<li><b>2 Python layers.</b> Dependencies change at most once a week for an app, and less often for a custom app. So a core layer and a group layer are enough.</li>
+<li><b>Apps that import from apps not in <code>required_apps</code></b> fall back to an asset build with all apps of the group. None of the 13 common apps does this. See <a href="#risks">the risks</a>.</li>
 </ul>
 
 <h2>Sources</h2>
