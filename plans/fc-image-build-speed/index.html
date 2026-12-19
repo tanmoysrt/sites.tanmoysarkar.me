@@ -194,7 +194,7 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 
 <h2 id="js">JS packages: out of the image, with a keep-list</h2>
 <h3>Why</h3>
-<p>The <code>node_modules</code> folders are the largest part of most app layers: 1,318 MB for frappe, 1,071 MB for hrms and 545 MB for crm. They are in the same layer as the code, so they move with each commit. The app server also copies them when it sets up a bench.</p>
+<p>The <code>node_modules</code> folders are the largest part of most app layers: 1,318 MB for frappe, 1,071 MB for hrms and 545 MB for crm. They are in the same layer as the code, so they move with each commit. The app server probably also copies them when it sets up a bench (not measured yet).</p>
 <p>But a few packages do run at runtime. So we cannot remove all of them.</p>
 <h3>What runs at runtime</h3>
 <p>Pilot keeps all <code>node_modules</code>. It links <code>&lt;app&gt;/public/node_modules</code> to <code>&lt;app&gt;/node_modules</code>, as <code>bench build</code> does, so <code>/assets/&lt;app&gt;/node_modules/...</code> works. We scanned 13 common apps. None of them has a committed symlink into <code>node_modules</code>. We found these runtime uses:</p>
@@ -305,7 +305,7 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 
 <h3 id="pull">Faster pulls on the app server</h3>
 <p><b>Why.</b> The new image has more layers, and each is smaller. The app server pulls 5 layers at a time today.</p>
-<p><b>How.</b> Raise <code>max-concurrent-downloads</code> in <code>daemon.json</code>, for example to 10. zstd layers also unpack faster than gzip layers. The bench setup then must stop the copy of <code>node_modules</code>: the copy follows the asset links into them.</p>
+<p><b>How.</b> Raise <code>max-concurrent-downloads</code> in <code>daemon.json</code>, for example to 10. zstd layers also unpack faster than gzip layers. The bench setup copies <code>sites</code> with <code>cp -L</code>, which probably follows the asset links into <code>node_modules</code>. We must measure this, and stop that copy.</p>
 
 <h3 id="skip">Skip the build when nothing changed</h3>
 <p><b>Why.</b> 120 repeat builds in one day had no app change, and 171 builds had the same apps and commits as another build that day.</p>
