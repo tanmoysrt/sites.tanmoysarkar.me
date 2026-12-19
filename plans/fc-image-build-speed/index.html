@@ -59,32 +59,39 @@
 <li><b>Benefit</b> is an estimate from the production numbers in the last column.</li></ul>
 <div class="quad">
 <div class="card good"><h4>Low effort, high gain: do first</h4><ul>
-<li><a href="#scheduler">Builds go to the warm server</a></li><li><a href="#gc">Keep the build cache</a></li><li><a href="#wait">Wait a short time for the warm server</a></li></ul>
+<li><a href="#scheduler">Builds go to the warm server</a></li><li><a href="#gc">Keep the build cache</a></li><li><a href="#wait">Wait a short time for the warm server</a></li><li><a href="#lock">Do not lock the package cache</a></li><li><a href="#registry">Do not buffer pushes in the registry proxy</a></li><li><a href="#chromium">Put Chromium in its own layer</a></li></ul>
 <p class="sub">Medium effort, high gain, next:</p><ul>
-<li><a href="#archives">Asset archives, with frappe</a></li><li><a href="#same">The same input gives the same layer</a></li><li><a href="#js">JS packages out, with a keep-list</a></li></ul></div>
+<li><a href="#archives">Asset archives, with frappe</a></li><li><a href="#same">The same input gives the same layer</a></li><li><a href="#repo">Push to one repository</a></li><li><a href="#js">JS packages out, with a keep-list</a></li><li><a href="#prebuild">Build ahead for new releases</a></li></ul></div>
 <div class="card big"><h4>High effort, high gain: the main project</h4><ul>
 <li><a href="#dockerfile">A generated Dockerfile with a stage for each app</a></li><li><a href="#python">Python packages in parts of one lock</a></li><li><a href="#rebase">A new base without app rebuilds</a> (comes with the new Dockerfile)</li></ul></div>
 <div class="card"><h4>Low gain: when convenient</h4><ul>
-<li><a href="#clone">Parallel clones from a local mirror</a></li><li><a href="#skip">Skip the build when nothing changed</a></li><li><a href="#context">No tar of the build context</a></li></ul></div>
+<li><a href="#clone">Parallel clones from a local mirror</a></li><li><a href="#skip">Skip the build when nothing changed</a></li><li><a href="#context">No tar of the build context</a></li><li><a href="#envvars">Set group variables late</a></li><li><a href="#agent">Small agent fixes</a></li></ul></div>
 <div class="card"><h4>Gain not known: measure first</h4><ul>
-<li><a href="#pull">Faster pulls on the app server</a></li><li><a href="#runtime">A base without compilers</a></li></ul></div>
+<li><a href="#runtime">A base without compilers</a></li><li><a href="#arch">Build both CPU types at the same time</a></li></ul></div>
 </div>
 <div class="table"><table>
 <tr><th>Idea</th><th>Goal</th><th>Effort</th><th>Benefit</th><th>Why we think so</th></tr>
 <tr><td><a href="#scheduler">Send each build to the server that has its cache</a></td><td>Builds go to the warm server</td><td><span class="tag lo">Low</span></td><td><span class="tag lo">High</span></td><td>3,405 of 4,397 repeat builds ran on another server: median 290 s there, 159 s on the same server.</td></tr>
 <tr><td><a href="#gc">Keep the build cache</a></td><td>Caching</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>525 frappe layers a day missed the cache on the server that had built them.</td></tr>
 <tr><td><a href="#wait">Wait a short time for the warm server</a></td><td>Builds go to the warm server</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>Turns more of the 290 s builds into 159 s builds. A build waits 15 s on average today.</td></tr>
+<tr><td><a href="#registry">Do not buffer pushes in the registry proxy</a></td><td>Faster push</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>nginx writes each layer upload to its own disk before the registry gets it. The push step takes 73 s on average.</td></tr>
+<tr><td><a href="#chromium">Put Chromium in its own layer</a></td><td>Fewer bytes</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>Its layer sits after the frappe layer, so each new frappe commit pushes it again.</td></tr>
+<tr><td><a href="#lock">Do not lock the package cache</a></td><td>Parallel work</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Measure first</span></td><td>Every app step locks one cache folder, so parallel builds on a server wait for each other. We do not know the wait time yet.</td></tr>
 <tr><td><a href="#clone">Parallel clones from a local mirror</a></td><td>Parallel work</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>The clone step takes 33 s on average.</td></tr>
-<tr><td><a href="#pull">Faster pulls on the app server</a></td><td>Fewer bytes, faster deploys</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Measure first</span></td><td>The pull and bench setup take 173 s on average. We have no split of this time yet.</td></tr>
+<tr><td><a href="#envvars">Set group variables late</a></td><td>Caching</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>71 builds in one day had environment variables. Each of them changes the key of every app layer.</td></tr>
+<tr><td><a href="#agent">Small agent fixes</a></td><td>Parallel work</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>Validations take 11 s on average. Each extra system package is its own build step.</td></tr>
+<tr><td><a href="#skip">Skip the build when nothing changed</a></td><td>Caching</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>About 5% of builds: 171 a day had the same apps and commits as another build.</td></tr>
 <tr><td><a href="#archives">Asset archives, with frappe</a></td><td>Download, build one time</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>The asset build is most of an app step. Uncached app steps cost 29 h a day for frappe and 21 h for hrms.</td></tr>
 <tr><td><a href="#same">The same input gives the same layer</a></td><td>Caching, fewer bytes</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>568 frappe layers a day were built before on another server. The push step takes 73 s on average.</td></tr>
 <tr><td><a href="#js">JS packages out, with a keep-list</a></td><td>Smaller images</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>frappe: 1,318 MB to about 580 MB, with Studio. hrms: 1,071 MB to 0. crm: 545 MB to 0.</td></tr>
-<tr><td><a href="#context">No tar of the build context</a></td><td>Parallel work</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Low</span></td><td>Saves the tar and gzip time. Not measured.</td></tr>
+<tr><td><a href="#repo">Push to one repository</a></td><td>Fewer bytes</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>Needed with the BuildKit push. Today dockerd mounts layers from other repositories: 1,715 in a sample of 149 builds.</td></tr>
+<tr><td><a href="#prebuild">Build ahead for new releases</a></td><td>Download, build one time</td><td><span class="tag md">Medium</span></td><td><span class="tag lo">High</span></td><td>134 frappe commits were built in one day. The first build of each makes the assets and the core Python layer.</td></tr>
 <tr><td><a href="#runtime">A base without compilers</a></td><td>Smaller images</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Measure first</span></td><td>Each image has <code>build-essential</code> and <code>-dev</code> packages.</td></tr>
+<tr><td><a href="#arch">Build both CPU types at the same time</a></td><td>Parallel work</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Measure first</span></td><td>A group on arm64 and x86_64 servers waits for 2 builds, one after the other.</td></tr>
+<tr><td><a href="#context">No tar of the build context</a></td><td>Parallel work</td><td><span class="tag md">Medium</span></td><td><span class="tag na">Low</span></td><td>Saves the tar and gzip time. Not measured.</td></tr>
 <tr><td><a href="#dockerfile">A generated Dockerfile with a stage for each app</a></td><td>One app never rebuilds others, parallel work</td><td><span class="tag hi">High</span></td><td><span class="tag lo">Highest</span></td><td>The app step takes 163 s of each build, and 19% is cached. 88% of the apps in a repeat build did not change.</td></tr>
 <tr><td><a href="#python">Python packages in 2 parts of one lock</a></td><td>Fewer bytes</td><td><span class="tag hi">High</span></td><td><span class="tag lo">High</span></td><td>frappe's 1,362 MB of Python packages move with each frappe commit today.</td></tr>
 <tr><td><a href="#rebase">A new base without app rebuilds</a></td><td>One app never rebuilds others</td><td><span class="tag lo">Low</span></td><td><span class="tag md">Medium</span></td><td>Low effort once the new Dockerfile exists. Rare, but each base change rebuilds every group today.</td></tr>
-<tr><td><a href="#skip">Skip the build when nothing changed</a></td><td>Caching</td><td><span class="tag lo">Low</span></td><td><span class="tag na">Low</span></td><td>About 5% of builds: 171 a day had the same apps and commits as another build.</td></tr>
 </table></div>
 <p><code>bench get-app</code> is not used in the new build. Press writes the steps itself, and pilot's asset archives are the model for the assets.</p>
 
@@ -338,13 +345,59 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <p><b>Why.</b> A change to the base, such as a security update of a system package, changes the first layer. Today every layer above it is built again, for every group.</p>
 <p><b>How.</b> The app and Python layers are added with <code>COPY --link</code>, so they do not depend on the base. BuildKit reuses them on the new base, and only the base layer moves. This is true only for layers that do not use files of the base, so the Python parts still use the new base when the Python version changes.</p>
 
-<h3 id="pull">Faster pulls on the app server</h3>
-<p><b>Why.</b> The new image has more layers, and each is smaller. The app server pulls 5 layers at a time today.</p>
-<p><b>How.</b> Raise <code>max-concurrent-downloads</code> in <code>daemon.json</code>, for example to 10. zstd layers also unpack faster than gzip layers. The bench setup copies <code>sites</code> with <code>cp -L</code>, which probably follows the asset links into <code>node_modules</code>. We must measure this, and stop that copy.</p>
+<h3 id="lock">Do not lock the package cache</h3>
+<p><b>Why.</b> Each app step mounts the cache folder <code>/home/frappe/.cache</code> with <code>sharing=locked</code>. uv and yarn share this one mount. With <code>locked</code>, only one build on a server can use the mount at a time. Other builds on that server wait, also when they install different apps.</p>
+<p><b>How.</b> Give uv and yarn separate cache mounts, each with its own <code>id</code>. uv locks its own cache files, so its mount can use <code>sharing=shared</code>. yarn 1 is not safe when 2 builds write one cache, so its mount stays locked, but a Python install no longer waits for a JS install. First we measure how long builds wait for the lock.</p>
+
+<h3 id="registry">Do not buffer pushes in the registry proxy</h3>
+<p><b>Why.</b> nginx is in front of the registry. Its <code>/v2/</code> block in the agent's nginx template has no <code>proxy_request_buffering off</code>. So nginx writes each layer upload to its own disk first, and sends it to the registry only when the upload is complete. A large layer goes to disk 2 times, and the registry starts late.</p>
+<p><b>How.</b> Add <code>proxy_request_buffering off</code>, <code>proxy_buffering off</code> and <code>proxy_http_version 1.1</code> to that block. Then nginx streams each layer to the registry as it comes in.</p>
+
+<h3 id="chromium">Put Chromium in its own layer</h3>
+<p><b>Why.</b> The Dockerfile copies the Chromium headless shell into the bench after <code>bench init</code>. The download is cached, but the layer sits after the frappe layer. So each new frappe commit makes and pushes the Chromium layer again.</p>
+<p><b>How.</b> Install it in the base, or add it as a layer of its own with <code>COPY --link</code>. Its key is the Chromium version and the CPU type. It changes only when Chromium changes.</p>
+
+<h3 id="repo">Push to one repository</h3>
+<p><b>Why.</b> Each group has its own repository in the registry: <code>&lt;namespace&gt;/&lt;group&gt;</code>. A push asks the registry if it has a layer in that repository. Today dockerd remembers where each layer came from, and mounts it from the other repository with no upload. In a sample of 149 builds, 1,715 layers were mounted this way. The BuildKit push mounts a layer only when it knows the source of the layer, and it usually does not know this for a layer that it built itself. So with the BuildKit push, the same layer from 2 groups can be uploaded 2 times.</p>
+<p><b>How.</b> Push all images to one repository, with one tag for each build. Then a layer that any group pushed before is found, and is not uploaded. The registry uses one password for all repositories, so access does not change. The cleanup of old images must work by tag. A test compares the bytes uploaded with and without this change.</p>
+
+<h3 id="prebuild">Build ahead for new releases</h3>
+<p><b>Why.</b> Many groups deploy soon after a frappe or erpnext release. The first build of each new commit makes the assets and the core Python layer, and the user waits for it. In one day, 134 different frappe commits were built.</p>
+<p><b>How.</b> Press already polls public apps for new releases. When it finds a new release commit, it starts a small build of only the asset archive and the core Python layer, for each CPU type. The archive goes to S3. The core layer goes to the warm build servers and the registry. Pilot's CI already publishes archives for some branches, which covers part of this.</p>
+
+<h3 id="arch">Build both CPU types at the same time</h3>
+<p><b>Why.</b> A group that has arm64 and x86_64 servers needs 2 images. Press creates the build for the second CPU type only when the first build ends. So the deploy waits for 2 builds, one after the other.</p>
+<p><b>How.</b> Press creates both builds at the start. They run on 2 build servers at the same time, and the deploy starts when both are done. First we count how many builds need both CPU types.</p>
+
+<h3 id="envvars">Set group variables late</h3>
+<p><b>Why.</b> The Dockerfile sets the environment variables of a group with <code>ENV</code> before <code>bench init</code>. So a group with variables gets a different key for frappe and every app layer after it. 71 builds in one day had variables.</p>
+<p><b>How.</b> The final stage sets them, after the app layers. A variable that an app build needs, such as a token for a private package index, goes only to the stage that needs it. First we check which variables builds use.</p>
+
+<h3 id="agent">Small agent fixes</h3>
+<ul>
+<li>Install all extra system packages in one step. Today each package gets its own steps.</li>
+<li>Remember the result of the Python syntax check for each app and commit. The validations take 11 s on average.</li>
+<li>Upload the built assets after the push, in the background, so the deploy does not wait for it.</li>
+<li>With <a href="#context">named build contexts</a>, the agent no longer copies each app into a build folder.</li>
+</ul>
 
 <h3 id="skip">Skip the build when nothing changed</h3>
 <p><b>Why.</b> 120 repeat builds in one day had no app change, and 171 builds had the same apps and commits as another build that day.</p>
 <p><b>How.</b> Press computes one key from all inputs: the apps and commits, the packages, the environment variables and the base. If an image with the same key exists, the deploy uses it. The gain is small, about 5% of builds, so this comes last.</p>
+
+<h2 id="aside">Set aside: changes to the bench deploy</h2>
+<p>These ideas change how an app server sets up a bench. They need too many changes for now, so this plan does not include them. The build changes above do not need them.</p>
+<ul>
+<li><b>Faster pulls on the app server:</b> more parallel layer downloads in <code>daemon.json</code>.</li>
+<li><b>No full copy of <code>sites</code>:</b> the bench setup copies <code>sites</code> with <code>cp -LR</code>, which probably follows the asset links into <code>node_modules</code>. The JS keep-list already makes this copy much smaller, with no change to the bench setup.</li>
+<li><b>One container in the bench setup, not 2</b>, with <code>config</code> written on the host.</li>
+<li><b>Config, SSH host keys and variables outside the image</b>, so one image can serve many groups.</li>
+<li><b>Chromium and other large files from a host folder</b>, not from the image.</li>
+<li><b>Pull ahead:</b> app servers pull the base and core layers before a deploy needs them.</li>
+<li><b>Lazy pulls</b> with zstd:chunked or eStargz.</li>
+<li><b>The New Bench job:</b> a higher queue priority, no nginx reload for a bench with no sites, and no registry login on each deploy.</li>
+<li><b>Deploy scheduling:</b> a limit for each server and each cluster in place of one global limit, a warm registry mirror before a fleet deploy, and job callbacks in place of 5 s polls.</li>
+</ul>
 
 <h2 id="risks">The cost and the risks</h2>
 <h3>A Python lock for all apps can fail</h3>
@@ -370,15 +423,18 @@ COPY --link --from=assets-hrms /out/ /bench/apps/hrms/</code></pre>
 <tr><td>App code</td><td>The agent clones each app in turn and sends a tar on stdin</td><td>Parallel clones from a local mirror, given as named contexts</td></tr>
 <tr><td>Build cache cleanup</td><td><code>docker system prune -af</code> at 90% disk</td><td>Builder garbage collection with a size limit</td></tr>
 <tr><td>Base</td><td>One base with compilers</td><td>A build base and a runtime base</td></tr>
+<tr><td>Cache mounts</td><td>One locked mount for uv and yarn</td><td>A shared mount for uv, a locked one for yarn</td></tr>
+<tr><td>Registry</td><td>One repository for each group, nginx buffers uploads</td><td>One repository with a tag for each build, nginx streams uploads</td></tr>
+<tr><td>CPU types</td><td>The second build starts when the first ends</td><td>Both builds start together</td></tr>
 </table></div>
 
 <h2>Order of work</h2>
 <ol>
 <li><b>Update Docker on the app servers</b> to a version that pulls zstd layers. This must be done before the BuildKit push uses zstd.</li>
 <li><b>Measure.</b> Run test builds on one server for each CPU type, for the cases in Tests below, with 3 real groups. Write down the time, the bytes pushed and pulled, and the size of each layer.</li>
-<li><b>Quick wins on today's Dockerfile.</b> Cache-aware scheduling, builder garbage collection, parallel clones, asset archives with frappe, and the BuildKit push. Each has its own setting, so it can be turned off. Compare the cache hits, the build time and the bytes pushed with step 1.</li>
+<li><b>Quick wins on today's Dockerfile.</b> Cache-aware scheduling, builder garbage collection, separate cache mounts, the registry proxy fix, Chromium in its own layer, parallel clones, asset archives with frappe, and the BuildKit push to one repository. Each has its own setting, so it can be turned off. Compare the cache hits, the build time and the bytes pushed with step 1.</li>
 <li><b>The new Dockerfile.</b> Generate one stage for each app. First run it next to the old build and compare the files of both images. Then turn it on for each group.</li>
-<li><b>Smaller images.</b> The JS keep-list, the runtime base, and faster pulls on the app servers.</li>
+<li><b>Smaller images and builds ahead.</b> The JS keep-list, the runtime base, and builds ahead for new releases.</li>
 </ol>
 
 <h2>Tests</h2>
