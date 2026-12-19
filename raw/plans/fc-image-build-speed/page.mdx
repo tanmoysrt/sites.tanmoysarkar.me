@@ -1,0 +1,616 @@
+---
+title: Faster image builds, with fewer bytes to push and pull
+lead: Most builds can reuse the work of earlier builds. Send each build to the server that has its cache, give each app its own stage, and push only the layers that changed. Nothing here is built yet.
+kind: Plan
+date: 2026-12-19
+---
+
+<Stats>
+  <Stat value="356 s" label="build, on average" />
+  <Stat value="+173 s" label="pull and bench setup" />
+  <Stat value="2,750" label="builds each day" />
+</Stats>
+
+A build server makes a Docker image for each deploy of a bench group and pushes it to a registry. Each app server pulls it. Numbers are production data from 19 December 2026, unless marked as an estimate.
+
+## The problem
+
+The image has one layer for each app, in a chain. A new frappe commit rebuilds the frappe layer and every app layer above it. All of them are pushed and pulled again.
+
+![Today a new frappe commit rebuilds the frappe, erpnext, hrms and crm layers and pushes 2.4 GB. The app server pulls them in 173 s.](before.png "Today, when frappe gets a new commit.")
+
+- In one day, the frappe layer missed the cache in 1,539 of 3,245 builds. 568 were built before on another server. 525 were built before on the same server, but the cache was gone or the builds ran at the same time.
+- A build pushes a median of 2.4 GB before compression. A changed frappe layer alone is 2.8 GB.
+- 2,020 repeat builds in one day had 19,245 apps. Only 2,379 (12%) changed, and 1,624 builds changed one app. The chain rebuilds every app after it.
+- Only 23% of repeat builds run on the server that built the group last. They take a median of 159 s, and 290 s on another server.
+
+Most bytes are packages, not code. They change rarely but share a layer with the code.
+
+| Layer | Code with .git | node_modules | Python packages |
+| --- | ---: | ---: | ---: |
+| frappe | 154 MB | 1,318 MB | 1,362 MB |
+| hrms | 46 MB | 1,071 MB | few |
+| crm | 59 MB | 545 MB | few |
+| erpnext | 217 MB | 34 MB | few |
+
+Measured on a laptop, public apps at a recent commit. hrms has 3 frontends. Most `node_modules` only builds the assets. pyarrow, opencv, plutoprint, litellm and onnxruntime make the Python packages large.
+
+## Ideas by effort and gain
+
+Low effort changes one part: Press, the agent or a config file. Medium changes 2 parts or adds storage. High is a new build design that runs next to the old one first.
+
+<Columns>
+<Card title="Low effort, high gain: do first" tone="ok">
+- Warm server, keep the cache, wait for it
+- Unlocked package cache
+- No push buffering, Chromium layer
+- Next, medium effort: archives, same layer, one repository, JS keep-list, build ahead
+</Card>
+<Card title="High effort, high gain: the main project" tone="info">
+- A stage for each app
+- Python packages in parts of one lock
+- A new base without app rebuilds
+</Card>
+<Card title="Low gain: when convenient">
+- Clones from a mirror, skip unchanged builds
+- No context tar, late variables, agent fixes
+</Card>
+<Card title="Gain not known: measure first" tone="warn">
+- A base without compilers
+- Both CPU types together
+</Card>
+</Columns>
+
+The benefit is an estimate from the numbers in the last column.
+
+| Idea | Effort | Benefit | Why we think so |
+| --- | --- | --- | --- |
+| Build on the server with the cache | <Tag ok>Low</Tag> | <Tag ok>High</Tag> | 3,405 of 4,397 repeat builds ran on another server. |
+| Keep the build cache | <Tag ok>Low</Tag> | <Tag warn>Medium</Tag> | 525 frappe misses a day on the server that built them. |
+| Wait for the warm server | <Tag ok>Low</Tag> | <Tag warn>Medium</Tag> | A build waits 15 s on average today. |
+| No push buffering in the proxy | <Tag ok>Low</Tag> | <Tag warn>Medium</Tag> | The push step takes 73 s on average. |
+| Chromium in its own layer | <Tag ok>Low</Tag> | <Tag warn>Medium</Tag> | It sits after frappe, so each frappe commit pushes it. |
+| Unlocked package cache | <Tag ok>Low</Tag> | <Tag>Measure first</Tag> | Parallel builds wait for one cache lock. |
+| Clones from a local mirror | <Tag ok>Low</Tag> | <Tag>Low</Tag> | The clone step takes 33 s on average. |
+| Set group variables late | <Tag ok>Low</Tag> | <Tag>Low</Tag> | 71 builds a day had variables. |
+| Small agent fixes | <Tag ok>Low</Tag> | <Tag>Low</Tag> | Validations take 11 s on average. |
+| Skip unchanged builds | <Tag ok>Low</Tag> | <Tag>Low</Tag> | About 5%: 171 builds a day repeated another. |
+| Asset archives, with frappe | <Tag warn>Medium</Tag> | <Tag ok>High</Tag> | Uncached app steps cost 29 h a day for frappe, 21 h for hrms. |
+| Same input, same layer | <Tag warn>Medium</Tag> | <Tag ok>High</Tag> | 568 frappe layers a day were built before elsewhere. |
+| JS keep-list | <Tag warn>Medium</Tag> | <Tag ok>High</Tag> | frappe 1,318 to about 580 MB. hrms and crm to 0. |
+| Push to one repository | <Tag warn>Medium</Tag> | <Tag ok>High</Tag> | dockerd mounted 1,715 layers in 149 builds. BuildKit does not. |
+| Build ahead for releases | <Tag warn>Medium</Tag> | <Tag ok>High</Tag> | 134 frappe commits were built in one day. |
+| A base without compilers | <Tag warn>Medium</Tag> | <Tag>Measure first</Tag> | Each image has `build-essential` and `-dev` packages. |
+| Both CPU types together | <Tag warn>Medium</Tag> | <Tag>Measure first</Tag> | arm64 and x86_64 builds run in turn. |
+| No tar of the build context | <Tag warn>Medium</Tag> | <Tag>Low</Tag> | Saves tar and gzip time. Not measured. |
+| A stage for each app | <Tag bad>High</Tag> | <Tag ok>Highest</Tag> | 163 s of each build, 19% cached. 88% of apps did not change. |
+| Python in 2 parts of one lock | <Tag bad>High</Tag> | <Tag ok>High</Tag> | frappe's 1,362 MB moves with each commit. |
+| New base, no app rebuilds | <Tag ok>Low</Tag> | <Tag warn>Medium</Tag> | Rare, but rebuilds every group. Low effort with the new Dockerfile. |
+
+<Details summary="Full table, with the goal of each idea">
+
+We want more cache hits, builds on the warm server, downloads in place of builds, no rebuild of the apps that did not change, fewer bytes to push and pull, smaller images, and more parallel work.
+
+| Idea | Goal | Effort | Benefit | Why we think so |
+| --- | --- | --- | --- | --- |
+| Send each build to the server that has its cache | Builds go to the warm server | Low | High | 3,405 of 4,397 repeat builds ran on another server: median 290 s there, 159 s on the same server. |
+| Keep the build cache | Caching | Low | Medium | 525 frappe layers a day missed the cache on the server that had built them. |
+| Wait a short time for the warm server | Builds go to the warm server | Low | Medium | Turns more of the 290 s builds into 159 s builds. A build waits 15 s on average today. |
+| Do not buffer pushes in the registry proxy | Faster push | Low | Medium | nginx writes each layer upload to its own disk before the registry gets it. The push step takes 73 s on average. |
+| Put Chromium in its own layer | Fewer bytes | Low | Medium | Its layer sits after the frappe layer, so each new frappe commit pushes it again. |
+| Do not lock the package cache | Parallel work | Low | Measure first | Every app step locks one cache folder, so parallel builds on a server wait for each other. We do not know the wait time yet. |
+| Parallel clones from a local mirror | Parallel work | Low | Low | The clone step takes 33 s on average. |
+| Set group variables late | Caching | Low | Low | 71 builds in one day had environment variables. Each of them changes the key of every app layer. |
+| Small agent fixes | Parallel work | Low | Low | Validations take 11 s on average. Each extra system package is its own build step. |
+| Skip the build when nothing changed | Caching | Low | Low | About 5% of builds: 171 a day had the same apps and commits as another build. |
+| Asset archives, with frappe | Download, build one time | Medium | High | The asset build is most of an app step. Uncached app steps cost 29 h a day for frappe and 21 h for hrms. |
+| The same input gives the same layer | Caching, fewer bytes | Medium | High | 568 frappe layers a day were built before on another server. The push step takes 73 s on average. |
+| JS packages out, with a keep-list | Smaller images | Medium | High | frappe: 1,318 MB to about 580 MB, with Studio. hrms: 1,071 MB to 0. crm: 545 MB to 0. |
+| Push to one repository | Fewer bytes | Medium | High | Needed with the BuildKit push. Today dockerd mounts layers from other repositories: 1,715 in a sample of 149 builds. |
+| Build ahead for new releases | Download, build one time | Medium | High | 134 frappe commits were built in one day. The first build of each makes the assets and the core Python layer. |
+| A base without compilers | Smaller images | Medium | Measure first | Each image has `build-essential` and `-dev` packages. |
+| Build both CPU types at the same time | Parallel work | Medium | Measure first | A group on arm64 and x86_64 servers waits for 2 builds, one after the other. |
+| No tar of the build context | Parallel work | Medium | Low | Saves the tar and gzip time. Not measured. |
+| A generated Dockerfile with a stage for each app | One app never rebuilds others, parallel work | High | Highest | The app step takes 163 s of each build, and 19% is cached. 88% of the apps in a repeat build did not change. |
+| Python packages in 2 parts of one lock | Fewer bytes | High | High | frappe's 1,362 MB of Python packages move with each frappe commit today. |
+| A new base without app rebuilds | One app never rebuilds others | Low | Medium | Low effort once the new Dockerfile exists. Rare, but each base change rebuilds every group today. |
+
+</Details>
+
+## The design
+
+Six changes work together. Press writes the build steps itself, with no `bench get-app`.
+
+1. **A generated Dockerfile.** Each app gets stages that run in parallel. `COPY --link` adds each layer, so it does not depend on the layers below.
+2. **2 Python layers from one lock:** frappe's packages, and the rest.
+3. **JS packages out**, except a small runtime keep-list.
+4. **The same input gives the same layer digest**, on any server.
+5. **Assets come from archives**, built once for each commit, as in pilot.
+6. **Builds go to the warm server.**
+
+![New design: only the frappe source and assets layers are new, about 200 MB. The rest is reused.](after.png "New design, when frappe gets a new commit. The push size is an estimate.")
+
+A deploy of frappe, erpnext and hrms, where only hrms changed:
+
+1. The scheduler picks the server that built this group last.
+2. The agent finds the archive `hrms-<commit>` in S3 and copies it to the local disk.
+3. BuildKit reuses the base, Python, frappe, erpnext and the hrms JS stage. It makes the hrms code layer.
+4. It pushes hrms code, hrms assets and a small layer with `apps.txt` and `assets.json`.
+5. The app server pulls only these.
+
+<Details summary="The deploy steps in full">
+
+1. Press asks the scheduler for a build server. The scheduler picks the server that built this group last time, so its cache is warm.
+2. The agent looks for the archive `hrms-<commit>`. The local disk does not have it. S3 has it, so the agent copies it to the local disk.
+3. BuildKit reuses the base, the Python layers, frappe and erpnext. It makes the hrms code layer. The hrms lockfiles did not change, so the stage that installs its JS packages is reused. The hrms assets come from the archive.
+4. BuildKit pushes the new layers: hrms code, hrms assets, and one small layer with `apps.txt` and `assets.json`.
+5. The app server pulls only these layers. It already has the others from the earlier bench.
+
+</Details>
+
+<Details summary="Rules">
+
+- Each layer depends only on its own inputs.
+- A part that changes rarely never shares a layer with code that changes often.
+- `apps.txt` keeps the group order, because hooks follow that order.
+- `required_apps` only decides which other app sources an asset build can see. It does not change the order of the apps.
+- The image has about 20 to 30 layers. Docker refuses an image with more than about 125 layers, so one layer for each Python package is not possible.
+- The final image keeps only the JS packages that run at runtime, such as socket.io for the realtime server.
+- Each app keeps a depth 1 `.git`, as today. frappe reads the branch and commit from it.
+
+</Details>
+
+## A stage for each app
+
+Today one `bench get-app` step gets the code, installs packages and builds assets, as one layer. Apps install in turn, so one change rebuilds every app after it. Press now writes 3 stages for each app:
+
+- **Source**, keyed on the commit.
+- **JS packages**, `yarn install` keyed on the lockfiles only. The agent puts them in `lockfiles/<app>/`.
+- **Assets**, built or taken from the archive. It sees only frappe and `required_apps`.
+
+![The app stages and Python stages run in parallel from the base. Their layers go into the image in group order.](stages.png "Stages that do not depend on each other run at the same time.")
+
+BuildKit runs independent stages together, up to the CPU limit. `required_apps` adds edges only to asset stages. Press stops before the build if they loop. When erpnext changes, the hrms layers keep their digest.
+
+<Details summary="Why and how, in full">
+
+Today each app runs `bench get-app` in one `RUN` step. That step gets the code, installs the Python packages and the JS packages, and builds the assets. So all of it is one layer. The apps install one after another, and each layer sits on the layer before it. A change in one app rebuilds every app after it in the list.
+
+This app step takes 163 s of each build on average, and only 19% of these steps come from the cache.
+
+Press writes the Dockerfile from the group, as it does today from a template, but it does not call `bench get-app`. A stage is a small build of its own, with its own inputs and its own cache key.
+
+- **Source:** the app code at its commit. The key is the commit.
+- **JS packages:** `yarn install` with only the `package.json` and lockfiles of the app. The key is the lockfiles, so a code change does not install the packages again.
+- **Assets:** builds the assets of the app, or takes them from the archive. It can see the source and JS packages of frappe and of the apps in `required_apps`, and nothing else.
+
+The last stage starts from the base and adds the layers of each app with `COPY --link`, in the order of `apps.txt`. A small step at the end writes `apps.txt` and `assets.json`, because all apps share these 2 files.
+
+Why it works:
+
+- BuildKit makes a graph of the stages. It runs at the same time all stages that do not wait for each other.
+- An asset stage waits for the stages of the apps it requires. If `required_apps` makes a loop, Press stops with a clear error before the build.
+- With `COPY --link`, a layer does not depend on the layers below it. When erpnext changes, the hrms layers keep their digest, and BuildKit does not build them again.
+- The agent puts only lockfiles in `lockfiles/<app>/`. So the JS stage sees no code, and a code change keeps its cache.
+
+</Details>
+
+<Details summary="Dockerfile sketch">
+
+```dockerfile title="A sketch. Press writes one block like this for each app."
+FROM base AS src-hrms
+COPY --link apps/hrms /bench/apps/hrms
+FROM base AS js-hrms
+COPY --link lockfiles/hrms/ /bench/apps/hrms/
+RUN --mount=type=cache,target=/home/frappe/.cache/yarn \
+    cd /bench/apps/hrms && yarn install --frozen-lockfile
+FROM base AS assets-hrms
+COPY --link --from=src-frappe /bench/apps/frappe /bench/apps/frappe
+COPY --link --from=js-frappe  /bench/apps/frappe /bench/apps/frappe
+COPY --link --from=src-hrms   /bench/apps/hrms   /bench/apps/hrms
+COPY --link --from=js-hrms    /bench/apps/hrms   /bench/apps/hrms
+RUN build-app-assets hrms /out    # writes only the built files
+FROM base AS final
+COPY --link --from=py-core     /out/ /bench/env/
+COPY --link --from=src-frappe  /bench/apps/frappe /bench/apps/frappe
+COPY --link --from=src-hrms    /bench/apps/hrms   /bench/apps/hrms
+COPY --link --from=assets-hrms /out/ /bench/apps/hrms/
+```
+
+</Details>
+
+## Python packages in 2 layers
+
+frappe has about 440 packages, so one layer for each is not possible. A `COPY --link` merge joins files, and the higher layer wins. If erpnext installs `pandas 2.1` and hrms `pandas 2.2`, the result is broken with no error. So versions are fixed before the build, and no 2 layers write one file.
+
+![2 stages install core and group packages. The layers stack into the final env.](merge.png "Each part has different packages, so the stack has no file twice.")
+
+1. `uv pip compile` makes one lock for the group, with frappe's lock as preferences.
+2. **core** is frappe's lock, shared by thousands of groups. **group** is the rest. Apps add a dependency at most once a week. A third part comes only if a measurement shows a saving.
+3. `uv pip install --no-deps --prefix /out` installs each part. The apps install with `--no-deps -e`.
+4. Each part is keyed on its pinned list with hashes, the base digest and the Python version.
+5. If 2 parts write one path, the build stops.
+
+A frappe commit with the same packages moves no Python bytes. A new package changes only the group part. A frappe release that changes its lock changes core once, for all groups on it.
+
+<Details summary="Why and how, in full">
+
+The Python packages of frappe alone are 1,362 MB. Today they are in the frappe layer, and the packages of each app are in its app layer. A new frappe commit moves all of them again, also when no package changed.
+
+Docker refuses an image with more than about 125 layers. Many small layers are also slower to pull, because each layer is one more request.
+
+A merge with `COPY --link` puts the layers on top of each other. If two layers have the same path, the higher layer wins. The merge does not know about package versions. After the pandas merge, some files are from 2.1 and some are from 2.2, and the metadata of both versions is there.
+
+1. **Resolve once.** Before the build, `uv pip compile` makes one lock for all apps of the group, with one version of each package. uv uses the versions of an existing lock as preferences. So we give it frappe's lock, and most groups get the same versions.
+2. **Divide the lock into 2 parts.** Each package goes into exactly one part. **core** holds the packages of frappe's lock, large and stable. **group** holds all other packages of the group. An app adds a dependency at most once a week, and a custom app less often. Most commits change only code, so the group part also stays the same for days.
+3. **Install each part as its own files.** `uv pip install --no-deps --prefix /out -r core.txt` writes only the new files, into `/out`. Then `COPY --link --from=py-core /out/ /bench/env/` adds only those files to the env.
+4. **Install the apps without dependencies.** `uv pip install --no-deps -e apps/<app>` writes only a small link file for each app. Each app has a different file name, so they do not overlap.
+5. **Key each part on its inputs:** the exact package list with versions and hashes, the base digest and the Python version.
+6. **Check for overlap.** If 2 parts write the same path, the build stops. A wrong split shows at build time, not in production.
+
+If the lock fails, because 2 apps need versions that do not agree, the build installs the apps one after another, as today, and logs the conflict. See the risks.
+
+</Details>
+
+## JS packages: a keep-list
+
+A few packages run at runtime. Pilot keeps all `node_modules`. In 13 common apps, none has a committed symlink into them. The app server probably copies them at bench setup (not measured).
+
+| Runtime use | Keep |
+| --- | --- |
+| Gantt, Code field, raw print, image viewer, barcode scan | frappe-gantt, ace-builds, qz-tray, js-sha256, photoswipe, html5-qrcode |
+| erpnext BOM 3D viewer | occt-import-js |
+| Realtime server | socket.io, cookie |
+| Website Theme save | sass, packages with SCSS |
+| Wiki share image (has a fallback) | satori, resvg |
+| Studio app publish | Studio's frontend, 443 MB |
+
+The image gets a keep-list layer for each app, keyed on the lockfiles. A scan finds `/assets/<app>/node_modules/<pkg>` paths and what the server node scripts load. When it cannot read a reference, it keeps the whole folder.
+
+<Details summary="How each runtime use loads its packages">
+
+The `node_modules` folders are the largest part of most app layers: 1,318 MB for frappe, 1,071 MB for hrms and 545 MB for crm. They are in the same layer as the code, so they move with each commit.
+
+Pilot links `<app>/public/node_modules` to `<app>/node_modules`, as `bench build` does, so `/assets/<app>/node_modules/...` works.
+
+| Use | How it uses the packages |
+| --- | --- |
+| Gantt view, Code field, raw print, image viewer, barcode scan | frappe's desk loads `/assets/frappe/node_modules/<pkg>` |
+| BOM 3D viewer | erpnext loads `/assets/erpnext/node_modules/occt-import-js` |
+| Realtime server | node runs `frappe/realtime` and each app's `realtime/handlers.js` |
+| Website Theme save | node runs `generate_bootstrap_theme.js`. Sass searches the `node_modules` of all apps. |
+| Wiki share image | node renders it. Without the packages, wiki uses a fallback. |
+| Studio app publish | runs `yarn build-studio-app` |
+
+The build stages keep all `node_modules`. The keep-list is:
+
+1. The packages that the app's source or built files name in `/assets/<app>/node_modules/<pkg>`. A scan finds these.
+2. The packages that the node scripts on the server load, with their dependencies. The scan starts from a known list: the realtime files, the theme script, and the wiki image script.
+3. The packages with SCSS that a Website Theme can import, and sass.
+4. If the scan finds a `node_modules` reference that it cannot read, it keeps the whole `node_modules` of that app. A wrong keep-list costs bytes, not a broken page.
+
+</Details>
+
+<Details summary="Keep-list sizes">
+
+| App | node_modules today | Keep-list |
+| --- | ---: | ---: |
+| frappe | 1,318 MB | about 580 MB |
+| erpnext | 34 MB | 12 MB |
+| hrms | 1,071 MB | 0 found |
+| crm | 545 MB | 0 found |
+
+Measured for frappe and erpnext on version-16 with all dependencies of each kept package. The frappe number has 63 MB for the URL and realtime packages, up to 70 MB for the theme, and 443 MB for Studio's frontend. We keep Studio, so Studio can still publish apps on the app server. The rest of frappe's packages, such as flow's 476 MB, go.
+
+A patch build runs `bench build` in the container, which needs all `node_modules`. So a patch build of a new image uses the asset archive of the new commit instead.
+
+</Details>
+
+## Reuse across builds and servers
+
+The cheapest byte is the one that does not move.
+
+**Same layer.** Git and the build write file times into each tar, so 2 builds of one commit differ. In 149 builds the registry got 2,355 layers and skipped 3,368. With `SOURCE_DATE_EPOCH`, Python writes hash-based `.pyc` files. BuildKit pushes with zstd. Today dockerd loads the image and the SDK compresses again.
+
+```bash title="Build and push"
+docker buildx build --build-arg SOURCE_DATE_EPOCH=0 \
+  --output type=image,name=$IMAGE,push=true,compression=zstd,rewrite-timestamp=true .
+```
+
+**Archives.** [Pilot](https://github.com/frappe/pilot/blob/develop/docs/prebuilt-assets.md) makes `<app>-<commit>.tar.gz`, a `.sha256` and a `manifest.json`. The agent looks on the local disk, then S3, then the GitHub release. Else the stage builds and stores one. The store skips frappe and finds files by time. Only public groups upload: 4 builds a day. Now any build with public inputs can upload.
+
+**Islands.** On version-16 one stage builds the page islands of all apps. After [frappe#49270](https://github.com/frappe/frappe/pull/49270), each app builds its own.
+
+**Warm server.** [Rendezvous hashing](https://en.wikipedia.org/wiki/Rendezvous_hashing) of group and server names ranks the servers. The build takes the first with room, else the least loaded. A stopped server moves only its groups. The hash uses the group, not the frappe commit, which is in thousands of groups.
+
+![Groups A and C go to server 1, which has their cache. Group B goes to server 2.](sched.png "Each group goes to the server that has its cache.")
+
+A miss elsewhere is cheap, because archives and the uv and yarn caches are local. We do not plan a shared cache disk, one central server or a full cache export.
+
+<Details summary="The same input gives the same layer, in full">
+
+In one day, 568 frappe layers missed the cache, but another build server had built the same commit before. If those layers had the same digest, the registry and many app servers would have them already. The build would still run, but the push and the pull would skip them.
+
+Today the digest changes for the same code. A layer is a tar file, and the tar has the time of each file. Git writes the clone time to each file, and the build writes the build time to each built file. The goal is to make more layers fall into the group that the registry skips.
+
+- Set `SOURCE_DATE_EPOCH` to one fixed time, and export with `rewrite-timestamp=true`. BuildKit then sets the times of new files to that value, so the tar is the same.
+- Python writes hash-based `.pyc` files when `SOURCE_DATE_EPOCH` is set. So the compiled files are also the same.
+- BuildKit pushes the image itself, with `push=true` and zstd compression. Today dockerd loads the image and then the SDK pushes it, which compresses each layer again. The push step takes 73 s on average.
+
+The built assets come from archives, so they are the same bytes in each build. For an asset stage that builds, we check that 2 builds give the same files before we trust its digest.
+
+</Details>
+
+<Details summary="Asset archives and islands, in full">
+
+Pilot already builds app assets as one archive for each commit, `<app>-<commit>.tar.gz`, with a `.sha256` file. A `manifest.json` in it lists the paths in the archive and the app's entries of `assets.json`. We use the same format.
+
+The agent finds the archive of each app before BuildKit starts, so the build itself needs no network.
+
+1. Look on the local disk of the build server.
+2. Look in S3. On a hit, copy it to the local disk.
+3. Look in the app's GitHub release, where pilot's CI publishes it. Check the checksum, then copy it to S3 and to the local disk.
+4. If none has it, the app's build stage makes the assets. The build exports the archive, and the agent puts it in S3 and on the local disk.
+
+The asset store today skips frappe, and only public groups can upload, so the store stays almost empty. Public groups ran 4 builds in one day.
+
+With one stage for each app, the other apps of a group cannot change what one app's stage builds. So any build can upload, if all inputs of that stage are public code on the standard base. An archive with other inputs gets the app source in its name, and only that source uses it.
+
+An island is a small Vue bundle that frappe shows inside a desk page.
+
+- The islands of frappe itself, such as charts, go in the frappe archive.
+- On version-16, one build makes the page islands of all apps together, so they share one vue file. This build gets its own stage. Its key is the page files of all apps in the group. It runs only when an app other than frappe has pages.
+- When frappe#49270 reaches the release branches, each app builds its own page islands. Then they go in the app archive, and the shared stage goes away.
+
+</Details>
+
+<Details summary="Cache across build servers, in full">
+
+For each build, the scheduler hashes the group name with the name of each server, and sorts the servers by the result. It takes the first server in that order that has room. If none has room, it takes the least loaded server, as it does today.
+
+- Groups spread evenly over the servers, so the load stays balanced.
+- When one server stops, only its groups move. The order of the other groups does not change.
+- A hash on the frappe commit would send thousands of groups to one server.
+
+We do not plan a shared disk for the BuildKit cache, one central build server, or a full cache export on each build. Each of these moves more bytes, or adds a single point of failure.
+
+</Details>
+
+## Smaller ideas
+
+Most work on today's Dockerfile.
+
+<Details summary="Keep the build cache">
+
+**Why.** In one day, 525 frappe layers missed the cache on the same server that had built them before. The build servers run `docker system prune -af --filter until=10h` when the disk is 90% full. That removes all build cache older than 10 hours, also the base and the frappe layers that most builds use.
+
+**How.** Stop the full prune for the build cache. Set the [build garbage collection](https://docs.docker.com/build/cache/garbage-collection/) of the builder in `daemon.json`: a size limit, and remove the cache that was not used for the longest time first. The cache that many builds use stays, and old one-time layers go first.
+
+</Details>
+
+<Details summary="Wait a short time for the warm server">
+
+**Why.** A repeat build on the same server takes a median of 159 s. On another server it takes 290 s. Today a build waits 15 s on average before it starts.
+
+**How.** When the first server in the hash order is full, the build waits for it for a short time, such as 60 s. Then it goes to the next server in the hash order, not to the least loaded server. The second server is also warm for the groups that moved there before.
+
+</Details>
+
+<Details summary="Clone in parallel, from a local mirror">
+
+**Why.** The clone step takes 33 s on average. The agent clones the apps one after another, and each clone of a new commit gets the files from GitHub again.
+
+**How.** The build server keeps a bare mirror of each repository. A new commit needs only `git fetch` of the new objects. Then the agent writes the files of the commit from the mirror. The agent does this for all apps at the same time.
+
+</Details>
+
+<Details summary="Do not tar the build context">
+
+**Why.** Today the agent makes a gzip tar of the whole build context and sends it to the build on stdin. That takes CPU and time, and BuildKit cannot see which files changed.
+
+**How.** Give each app as a [named build context](https://docs.docker.com/reference/cli/docker/buildx/build/#build-context): `--build-context hrms=/path/to/hrms`. The Dockerfile uses `COPY --link --from=hrms . /bench/apps/hrms`. BuildKit reads the folders directly and computes the cache key from the files.
+
+</Details>
+
+<Details summary="A base without compilers">
+
+**Why.** The base installs `build-essential` and `-dev` packages. They are needed only when a Python package builds from source, but each image keeps them.
+
+**How.** Use 2 bases. The build base has the compilers, and the Python and asset stages run on it. The runtime base has only what the bench needs to run, and the final image starts from it. We measure the saving first, because many groups install system packages of their own.
+
+</Details>
+
+<Details summary="A new base without app rebuilds">
+
+**Why.** A change to the base, such as a security update of a system package, changes the first layer. Today every layer above it is built again, for every group.
+
+**How.** The app and Python layers are added with `COPY --link`, so they do not depend on the base. BuildKit reuses them on the new base, and only the base layer moves. This is true only for layers that do not use files of the base. So the Python parts still use the new base when the Python version changes.
+
+</Details>
+
+<Details summary="Do not lock the package cache">
+
+**Why.** Each app step mounts the cache folder `/home/frappe/.cache` with `sharing=locked`. uv and yarn share this one mount. With `locked`, only one build on a server can use the mount at a time. Other builds on that server wait, also when they install different apps.
+
+**How.** Give uv and yarn separate cache mounts, each with its own `id`. uv locks its own cache files, so its mount can use `sharing=shared`. yarn 1 is not safe when 2 builds write one cache, so its mount stays locked, but a Python install no longer waits for a JS install. First we measure how long builds wait for the lock.
+
+</Details>
+
+<Details summary="Do not buffer pushes in the registry proxy">
+
+**Why.** nginx is in front of the registry. Its `/v2/` block in the agent's nginx template has no `proxy_request_buffering off`. So nginx writes each layer upload to its own disk first, and sends it to the registry only when the upload is complete. A large layer goes to disk 2 times, and the registry starts late.
+
+**How.** Add `proxy_request_buffering off`, `proxy_buffering off` and `proxy_http_version 1.1` to that block. Then nginx streams each layer to the registry as it comes in.
+
+</Details>
+
+<Details summary="Put Chromium in its own layer">
+
+**Why.** The Dockerfile copies the Chromium headless shell into the bench after `bench init`. The download is cached, but the layer sits after the frappe layer. So each new frappe commit makes and pushes the Chromium layer again.
+
+**How.** Install it in the base, or add it as a layer of its own with `COPY --link`. Its key is the Chromium version and the CPU type. It changes only when Chromium changes.
+
+</Details>
+
+<Details summary="Push to one repository">
+
+**Why.** Each group has its own repository in the registry: `<namespace>/<group>`. A push asks the registry if it has a layer in that repository. Today dockerd remembers where each layer came from, and mounts it from the other repository with no upload. In a sample of 149 builds, 1,715 layers were mounted this way.
+
+The BuildKit push mounts a layer only when it knows the source of the layer. It usually does not know this for a layer that it built itself. So with the BuildKit push, the same layer from 2 groups can be uploaded 2 times.
+
+**How.** Push all images to one repository, with one tag for each build. Then a layer that any group pushed before is found, and is not uploaded. The registry uses one password for all repositories, so access does not change. The cleanup of old images must work by tag. A test compares the bytes uploaded with and without this change.
+
+</Details>
+
+<Details summary="Build ahead for new releases">
+
+**Why.** Many groups deploy soon after a frappe or erpnext release. The first build of each new commit makes the assets and the core Python layer, and the user waits for it. In one day, 134 different frappe commits were built.
+
+**How.** Press already polls public apps for new releases. When it finds a new release commit, it starts a small build of only the asset archive and the core Python layer, for each CPU type. The archive goes to S3. The core layer goes to the warm build servers and the registry. Pilot's CI already publishes archives for some branches, which covers part of this.
+
+</Details>
+
+<Details summary="Build both CPU types at the same time">
+
+**Why.** A group that has arm64 and x86_64 servers needs 2 images. Press creates the build for the second CPU type only when the first build ends. So the deploy waits for 2 builds, one after the other.
+
+**How.** Press creates both builds at the start. They run on 2 build servers at the same time, and the deploy starts when both are done. First we count how many builds need both CPU types.
+
+</Details>
+
+<Details summary="Set group variables late">
+
+**Why.** The Dockerfile sets the environment variables of a group with `ENV` before `bench init`. So a group with variables gets a different key for frappe and every app layer after it. 71 builds in one day had variables.
+
+**How.** The final stage sets them, after the app layers. A variable that an app build needs, such as a token for a private package index, goes only to the stage that needs it. First we check which variables builds use.
+
+</Details>
+
+<Details summary="Small agent fixes">
+
+- Install all extra system packages in one step. Today each package gets its own steps.
+- Remember the result of the Python syntax check for each app and commit. The validations take 11 s on average.
+- Upload the built assets after the push, in the background, so the deploy does not wait for it.
+- With named build contexts, the agent no longer copies each app into a build folder.
+
+</Details>
+
+<Details summary="Skip the build when nothing changed">
+
+**Why.** 120 repeat builds in one day had no app change, and 171 builds had the same apps and commits as another build that day.
+
+**How.** Press computes one key from all inputs: the apps and commits, the packages, the environment variables and the base. If an image with the same key exists, the deploy uses it. The gain is small, about 5% of builds, so this comes last.
+
+</Details>
+
+## The risks
+
+- **The lock can fail.** The build then installs apps in turn, as today, and logs it.
+- **An asset can import another app.** 13 common apps, 26,831 imports, cross none. 6 import `sites/common_site_config.json`, so the stage writes `{"webserver_port": 8000, "socketio_port": 9000}`, as pilot does. The code uses it only when the URL has a port. The archive key is the app commit and the frappe major version. A failure falls back to a build with all apps, keyed on all commits. A test build compares both images first.
+- **The keep-list can miss a package.** A test bench checks for 404s on `/assets/*/node_modules/`.
+
+<Details summary="The risks in full">
+
+**A Python lock for all apps can fail.** Today the apps install one after another. When two apps need different versions of a package, the last app wins, and nothing fails. A lock for all apps turns that into a build failure for a group that deploys today. When the lock fails, the build installs the apps one after another, as today, and logs the conflict.
+
+**An asset build can need more than its app.** Today the assets of all apps build in one bench, where all apps of the group are present. frappe's build lets a file import from any app folder, and from the `node_modules` of any app. So an app can import from another app without listing it in `required_apps`, and today it works.
+
+In the new build, the asset stage of an app sees only frappe and the apps in `required_apps`. An import from any other app fails there. The archive also must not depend on other apps, because its key is only the app commit and the frappe major version, as in pilot and the Press store. The 6 frontends that import `sites/common_site_config.json` read the realtime port from it.
+
+Custom apps can still import across apps. When an asset stage fails on an import that it cannot find, the build makes the assets of that app with all apps of the group present. That archive gets the commits of all apps in its key, and only that group uses it. Before any group uses the new Dockerfile, a test build makes both images and compares their files.
+
+**The keep-list can miss a package.** An app can load a package in a way that the scan does not see, such as a path that the code builds at runtime. Then a page fails to load a file. To find this early, a test bench of each common app opens its main pages and checks for 404 errors. The scan keeps the whole folder when it is not sure.
+
+</Details>
+
+## Order of work
+
+1. Update Docker on app servers to pull zstd.
+2. Measure on one server for each CPU type, with 3 real groups: time, bytes pushed and pulled, layer sizes.
+3. Quick wins on today's Dockerfile: scheduling, garbage collection, cache mounts, the proxy, Chromium, clones, archives with frappe, and the BuildKit push to one repository. Each can be turned off.
+4. Run the new Dockerfile next to the old one, compare files, then turn it on.
+5. Keep-list, runtime base and builds ahead.
+
+Tests cover cold, repeat, app and package changes, system packages, parallel builds and another server. Each compares time, CPU, disk I/O and bytes, on a clean app server and on one with a similar bench.
+
+<Details summary="Order of work and tests, in full">
+
+1. **Update Docker on the app servers** to a version that pulls zstd layers. This must be done before the BuildKit push uses zstd.
+2. **Measure.** Run test builds on one server for each CPU type, for the test cases below, with 3 real groups. Write down the time, the bytes pushed and pulled, and the size of each layer.
+3. **Quick wins on today's Dockerfile.** Cache-aware scheduling, builder garbage collection, separate cache mounts, the registry proxy fix, Chromium in its own layer, parallel clones, asset archives with frappe, and the BuildKit push to one repository. Each has its own setting, so it can be turned off. Compare the cache hits, the build time and the bytes pushed with step 2.
+4. **The new Dockerfile.** Generate one stage for each app. First run it next to the old build and compare the files of both images. Then turn it on for each group.
+5. **Smaller images and builds ahead.** The JS keep-list, the runtime base, and builds ahead for new releases.
+
+The test cases:
+
+- A cold build, and the same build again.
+- One app added, and one app removed.
+- A new app commit with the same packages.
+- One Python package version changed.
+- System packages changed.
+- Several builds at the same time with shared packages.
+- The same build on another server.
+
+For each, compare the time, CPU, disk I/O, bytes pushed and bytes pulled on a clean app server and on one that already runs a similar bench.
+
+</Details>
+
+<Details summary="Changes and decisions">
+
+| Part | Today | New |
+| --- | --- | --- |
+| Scheduler | The least loaded server | The group's server by hash, else the least loaded |
+| Asset store | Skips frappe. Only public groups upload. Finds files by time | Includes frappe. Trusted builds upload. Pilot format with a manifest |
+| Dockerfile | One layer for each app, in a chain | One stage for each app, added with `COPY --link` |
+| Python packages | In the frappe layer and each app layer | 2 layers, core and group, from one lock |
+| `node_modules` | In the image | Only in build stages. The image gets a keep-list |
+| File times | Clone and build time | One fixed time, so the same input gives the same digest |
+| Push | dockerd loads the image, then the SDK pushes it with gzip | BuildKit pushes it with zstd and fixed file times |
+| App code | The agent clones each app in turn and sends a tar on stdin | Parallel clones from a local mirror, given as named contexts |
+| Build cache cleanup | `docker system prune -af` at 90% disk | Builder garbage collection with a size limit |
+| Base | One base with compilers | A build base and a runtime base |
+| Cache mounts | One locked mount for uv and yarn | A shared mount for uv, a locked one for yarn |
+| Registry | One repository for each group, nginx buffers uploads | One repository with a tag for each build, nginx streams uploads |
+| CPU types | The second build starts when the first ends | Both builds start together |
+
+Decisions:
+
+- **Studio stays.** The image keeps Studio's 443 MB of JS packages, so Studio can still publish apps on the app server.
+- **A shallow clone is enough.** Each app keeps a `.git` folder with only its commit (depth 1), as today. frappe reads the branch and the commit from it.
+- **Docker on the app servers gets updated** to a version that pulls zstd layers, before the BuildKit push uses zstd.
+- **2 Python layers.** Dependencies change at most once a week for an app, and less often for a custom app. So a core layer and a group layer are enough.
+- **Apps that import from apps not in `required_apps`** fall back to an asset build with all apps of the group. None of the 13 common apps does this.
+
+</Details>
+
+<Details summary="Set aside: bench deploy changes">
+
+These ideas change how an app server sets up a bench. They need too many changes for now, so this plan does not include them. The build changes above do not need them.
+
+- **Faster pulls on the app server:** more parallel layer downloads in `daemon.json`.
+- **No full copy of `sites`:** the bench setup copies `sites` with `cp -LR`, which probably follows the asset links into `node_modules`. The JS keep-list already makes this copy much smaller, with no change to the bench setup.
+- **One container in the bench setup, not 2**, with `config` written on the host.
+- **Config, SSH host keys and variables outside the image**, so one image can serve many groups.
+- **Chromium and other large files from a host folder**, not from the image.
+- **Pull ahead:** app servers pull the base and core layers before a deploy needs them.
+- **Lazy pulls** with zstd:chunked or eStargz.
+- **The New Bench job:** a higher queue priority, no nginx reload for a bench with no sites, and no registry login on each deploy.
+- **Deploy scheduling:** a limit for each server and each cluster in place of one global limit, a warm registry mirror before a fleet deploy, and job callbacks in place of 5 s polls.
+
+</Details>
+
+<Sources>
+- [Press](https://github.com/frappe/press): deploy candidate, build, scheduler and asset store
+- [Agent](https://github.com/frappe/agent): image builder and bench setup
+- [Pilot prebuilt assets](https://github.com/frappe/pilot/blob/develop/docs/prebuilt-assets.md)
+- [Dockerfile `COPY --link`](https://docs.docker.com/reference/dockerfile/#copy---link)
+- [BuildKit image exporter: compression and `rewrite-timestamp`](https://docs.docker.com/build/exporters/image-registry/)
+- [Layer limit near 125](https://git.uninsane.org/colin/nixpkgs/commit/8adaae2df21852806782e659947bd7e3ff86eee5)
+- [Rendezvous hashing](https://en.wikipedia.org/wiki/Rendezvous_hashing)
+- [Multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
+- [Build garbage collection](https://docs.docker.com/build/cache/garbage-collection/)
+- [Named build contexts](https://docs.docker.com/reference/cli/docker/buildx/build/#build-context)
+- [uv: lock with preferences from an existing file](https://docs.astral.sh/uv/pip/compile/)
+- [BuildKit reproducible builds and `SOURCE_DATE_EPOCH`](https://github.com/moby/buildkit/blob/master/docs/build-repro.md)
+- [Python hash-based `.pyc` with `SOURCE_DATE_EPOCH`](https://docs.python.org/3/library/py_compile.html)
+</Sources>

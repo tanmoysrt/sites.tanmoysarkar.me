@@ -1,0 +1,124 @@
+---
+title: Give a host process the network of a VM
+lead: A Virtual Interface gives a process on an externally managed host the same network as a VM. Split the shared network code into three classes first, so the VM and the interface use the same parts.
+kind: Plan
+date: 2026-12-17
+links:
+  - label: "Builds on #827"
+    href: https://github.com/frappe/atlas/pull/827
+  - label: "Replaces #706"
+    href: https://github.com/frappe/atlas/pull/706
+---
+
+Some services need direct access to the disks of a host, so they cannot run in a virtual machine (VM). They still need a private address, a public IP and a firewall. A **Virtual Interface** gives a process on the host the same network as a VM.
+
+The first version exists on a local branch on top of [frappe/atlas#827](https://github.com/frappe/atlas/pull/827).
+
+## How the traffic flows
+
+Traffic goes from the host uplink through the Metal namespace, which holds the firewall, to the namespace of the process.
+
+![Traffic goes from the host uplink through the Metal namespace, which holds the firewall, to the namespace of the process](traffic.png "metald builds the left and middle parts with the same code as for a VM. Only the right end is new: a namespace in place of a VM.")
+
+The process starts in its own network namespace. With systemd, this takes one line:
+
+```ini title="systemd unit"
+NetworkNamespacePath=/run/netns/vif-42-0008
+```
+
+## Who can create one
+
+Only the tenant that manages an externally managed host can create a Virtual Interface on it. Any tenant can be that tenant.
+
+| Request | Result |
+| --- | --- |
+| The tenant that manages the host | `202` |
+| A normal host, also for tenant 0 | `404` |
+| A host that another tenant manages | `404` |
+| Its own host, while setup still runs | `409` |
+
+Atlas refuses to archive the host, clear **Externally Managed** or change the tenant until the last Virtual Interface is deleted.
+
+## The problem in the code
+
+The VM and the Virtual Interface already share one implementation. But the shared class, `NetworkOwnerService`, does three jobs. The VM service inherits all three, so network code and VM code stay mixed.
+
+<Figure src="first-version.png" alt="The VM service and the interface service both inherit NetworkOwnerService, which holds lifecycle, network and public IP lookup" caption="The first version. One base class does three jobs." />
+
+## The proposed structure
+
+Split the base class by job. Each part becomes its own class.
+
+![The Virtual Machine and the Virtual Interface both use MetalRecordService, VirtualNetwork and PublicIPService](structure.png "Each class has one job. The VM and the Virtual Interface use the same three.")
+
+The table shows what each class does and what moves into it.
+
+| Class | Job | What moves there |
+| --- | --- | --- |
+| `MetalRecordService` | Create state, termination and every call to metald. The VM and interface services extend it. | `get_information`, `terminate`, `validate_deletion`, `change_lock`, error translation |
+| `VirtualNetwork` | Every network change. A document gives it as `document.network`. | Routes, firewall, throughput, gateway role, WireGuard gateway access |
+| `PublicIPService` | Every public IP lookup and change. It exists today. | The lookups that now repeat in the shared class |
+
+Code then reads the same for both objects:
+
+```python title="Same call for both objects"
+virtual_machine.network.set_routes(routes)
+virtual_interface.network.set_routes(routes)
+```
+
+- **A new network feature goes in one class.** Both objects get it.
+- **A new VM feature does not touch network code.**
+- The shared form class `NetworkOwnerDocument` becomes `MetalRecordDocument`, to match the service.
+- The API routes of the VM and the interface stay separate. Each is about three lines, and each has its own response type and API text.
+
+## What does not change
+
+- The VM API, its responses and its error codes.
+- Stored VM data. The database gets one new table and one new link field on Public IP Allocation.
+- The Metal API for a VM. A create request gets an optional `kind`, and an empty `kind` means a VM.
+
+Some error texts change. They now name the object, for example "vm-42-0008" in place of "this Virtual Machine".
+
+## The form
+
+The Virtual Interface form uses the network part of the VM form and the same actions. The create dialog has one field, the host. The tenant comes from the host.
+
+| Section | Left | Right |
+| --- | --- | --- |
+| Status | Current State, Tenant ID, Server | Error, Is Termination Protected |
+| Network | Public IPv4, Public IPv6, Routed IPv6, Is Privileged, Network Gateway | WireGuard Mesh IPv6, Private and Public Throughput, WireGuard Gateway Access |
+| Routes and Firewall | Routes, Firewall | |
+| Tags | Tags | |
+
+## Order of work
+
+1. **Pull request 1: restructure the VM network code.** It adds no feature. The VM tests prove that the behavior is the same.
+2. **Pull request 2: metald.** Add the interface kind and the process namespace.
+3. **Pull request 3: Atlas.** Add the Virtual Interface, its API, the form, the generated client and the docs.
+
+Each pull request goes on top of the one before, and the first goes on top of #827. A reviewer can then check moved code apart from new code.
+
+<Note tone="warn" title="Upgrade metald first">
+Upgrade metald on the host before the first create. An older metald rejects it.
+</Note>
+
+## What is tested
+
+- The Atlas tests for VMs, public IPs, hosts, services and the API pass with the first version. The Go tests of the changed metald packages also pass.
+- The access rule has tests for each line of the table above.
+
+<Note tone="warn" title="Not tested yet">
+This version is not tested on a real host. Before merge, create one interface on a development host and run a process in it. Check the mesh, a public IP, a firewall rule, a metald restart and a reboot.
+</Note>
+
+## Limits
+
+- The firewall and the limits apply to the process, but root on the host can change them. They protect the service. They do not contain a tenant that has root.
+- A Virtual Interface cannot move to another host.
+- It gets one public IPv6 address, not a larger block.
+- Stop the process before you delete the interface. A process that stays loses its network.
+
+<Sources>
+- [frappe/atlas#827, the base of this plan](https://github.com/frappe/atlas/pull/827)
+- [frappe/atlas#706, which this plan replaces](https://github.com/frappe/atlas/pull/706)
+</Sources>

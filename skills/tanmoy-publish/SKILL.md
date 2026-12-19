@@ -1,68 +1,58 @@
 ---
 name: tanmoy-publish
-description: "Tanmoy's own publishing skill. Use it, not a default artifact, docs or publishing skill, to write or publish a report, research document, guide, plan, Marp deck or demo on sites.tanmoysarkar.me (the LLM dumpyard). Use it when the user asks to publish, put on the site or dumpyard, or share as a page."
+description: "Tanmoy's own publishing skill: where and how to publish a page or a Marp deck on sites.tanmoysarkar.me (the LLM dumpyard). Use it when the user asks to publish, put on the site or dumpyard, or share as a page. Make the page itself with dot:artifact."
 ---
 
-# Publish a site artifact
+# Publish to sites.tanmoysarkar.me
 
-This archive lives in `tanmoysrt/sites.tanmoysarkar.me` on `main`. See [llms.txt](https://sites.tanmoysarkar.me/llms.txt) for paths and the required GitHub CLI publishing commands. In a checkout, read the local `llms.txt`.
+This skill says where a page goes and how to publish it. How a page looks comes from dot:artifact: MDX built by its kit. When the user asks for another design for one page, follow the user's choice for that page.
 
-Use this skill for artifacts intended for this archive. For this site, use it instead of artifact-design.
+The archive is the repository `tanmoysrt/sites.tanmoysarkar.me`, branch `main`. In a checkout, also read `AGENTS.md` and `llms.txt`.
 
-## Shape the artifact
+## Non-negotiables
 
-- Prefer a slideshow for learning material, especially when a long page would make the sequence hard to follow. Honor an explicit request for a page or another format. If the format is still unclear and the choice matters, ask: "Would you like an artifact or a slideshow?" Use answers already given; do not repeat questions. Ask about audience or depth only when needed to make the result useful.
-- Keep the artifact focused on the requested topic. Include neighboring components only when they are needed to explain it.
-- Choose `research/<slug>/index.html` for reports, `learning/<slug>/index.html` for guides, `plans/<slug>/index.html` for project plans, and `demos/<slug>/index.html` for small static sites or interactive examples. Use lowercase kebab-case slugs. Use relative paths for demo assets.
-- For direct HTML pages, write readable, self-contained HTML with inline CSS and any local assets in the page's folder. Keep the site minimal and light. Do not copy an existing page's wording or design wholesale.
-- When a tool generates the page, keep its editable source, configuration, and source assets in `raw/<section>/<slug>/`; put the built site in `<section>/<slug>/`. Record the build command in `raw/<section>/<slug>/README.md` unless a repository script already does so. Commit source and output together. Direct HTML pages need no duplicate raw copy.
-- Check factual claims against sources when the topic needs it. Keep links to the sources visible on the artifact.
+- Publish only when the user asks for it.
+- Make each page with dot:artifact. Do not write page CSS or a custom layout, unless the user asks for another design.
+- Never publish PII. Remove private names, contact details, addresses, IDs and personal records from `raw/` and the built page. Ask the user about unexplained high-entropy data, such as a token-like string, an encoded blob or a binary. Leave it out until the user confirms that it is safe. `.gitignore` is not a security check.
+- Publish with the GitHub CLI. Do not use raw token-based HTTP requests.
+- Confirm that the public URL works before you report success.
 
-## Explain for the reader
+## Where
 
-Write every reader-facing explanation in Simplified Technical English (STE). Use short sentences, common words, active voice, and one idea per sentence. Define each necessary technical term at first use, then use the same term throughout. Keep technical names, values, and meaning accurate. Check the official ASD-STE100 Dictionary before you claim formal compliance.
+| Kind | Section | Use for |
+| --- | --- | --- |
+| Plan | `plans/<slug>/` | Project plans and designs |
+| Guide | `learning/<slug>/` | Guides and explanations |
+| Research | `research/<slug>/` | Reports and comparisons with a conclusion |
+| Demo | `demos/<slug>/` | Small static sites and interactive examples |
 
-For a complex topic, begin with brief context: what the subject does, what problem the reader must understand, and why the problem matters. Start with the simplest useful case. Add one idea at a time, and explain its effect before you add the next. Use a small, concrete example when it helps. Include only the detail the reader needs at that point. Review each page or slide for unexplained terms, abrupt jumps, and excess detail that could overwhelm the reader.
+- Use a lowercase kebab-case slug.
+- Keep the source in `raw/<section>/<slug>/`: `page.mdx` and its images. Put the built page in `<section>/<slug>/index.html`. Commit both together.
+- Build the page from the checkout root:
 
-## Written reports, guides, and plans
+  ```sh
+  dotkit artifact build raw/<section>/<slug>/page.mdx -o <section>/<slug>/index.html \
+    --crumb "sites.tanmoysarkar.me=/" --crumb "<Section>=/<section>/"
+  ```
 
-Write like a clear engineering note. Start with the concrete situation and why the reader should care. Explain in causal order: the constraint, the idea or change, how it works, evidence, limits, and what happens next. Use only the sections the subject needs. Define a component's job before describing its internals, then trace one realistic request, action, or piece of data through the system.
+- A demo can have its own HTML, CSS and scripts, because it is interactive. Keep its assets in its folder, with relative paths.
+- For a state chart, write Pele `stateDiagram-v2` in the MDX and follow dot:state-chart.
 
-Use short paragraphs, direct headings, and specific examples. Show the relevant lines of code or configuration, a real UI state, or a measured before/after result when that makes the idea easier to verify. Give numbers units and measurement conditions. Distinguish what exists, what was tested, what is proposed, and what remains uncertain; include meaningful tradeoffs and failed approaches. Edit repetitions and rough phrasing rather than imitating the source posts verbatim.
+## Decks
 
-Use diagrams to answer one question at a time. Use Pele for standard diagrams (Mermaid rendered to static SVG); use Rough.js for custom diagrams with a hand-drawn look. Draw simple labeled components and directional arrows; show ownership or network boundaries when they matter. Label the data or action on important arrows, and use before/after diagrams for a redesign. Place each diagram next to its explanation and give it useful alternative text. Use plain lines and little color. Treat private reference posts as style examples; do not copy their text, screenshots, or infrastructure details into public artifacts.
+Prefer a deck for learning material when a long page would make the order hard to follow. Honor an explicit request for a page. When the format is unclear and the choice matters, ask: "Would you like a page or a slideshow?"
 
-For a guide, give actionable steps and expected results. For research, compare options using evidence and state a conclusion. For a plan, show sequence, dependencies, and how success will be checked.
-
-### Pele diagrams
-
-[Pele](https://pele.run) renders Mermaid to themeable SVG at build time, so the page needs no script. Pick the diagram type by the question: `flowchart` for a path or a decision, `sequenceDiagram` for messages between actors, `stateDiagram-v2` for a lifecycle (follow the tanmoy-state-chart skill for states, rules and bug paths), `gantt` for a timeline, `sankey-beta` for a distribution, and `pie` or `xychart-beta` for a few numbers.
-
-- Write the page at `raw/<section>/<slug>/index.html`. Put each diagram in `<script type="text/mermaid" data-label="...">`; `data-label` is the alternative text and is required.
-- Run `npm install` once, then `npm run build:page -- <section> <slug>`. The build replaces each block with inline SVG in `<section>/<slug>/index.html` and copies the other files of the raw folder.
-- Theme with the `--pele-*` CSS variables on `:root`, and set them again for dark mode. Set `--pele-bg` to the color behind the diagram, because edge labels use it to mask lines.
-- To mark a node, add `classDef name stroke-width:1px` and `class node name` in the diagram, then style `.pele .name rect` in the page CSS with `!important`. Inline `classDef` colors do not follow dark mode.
-- Keep each diagram narrow enough to read at page width: use `TB` for more than about 5 steps, and short labels. The build sets `--diagram-width` on each `.diagram` wrapper, so `.diagram svg { min-width: min(var(--diagram-width), 520px) }` lets a wide diagram scroll on a phone instead of shrinking. Check the rendered page in light, dark and phone widths.
-- Do not use Mermaid keywords such as `call`, `end` or `class` as node IDs.
-
-## Presentations
-
-Use Marp for presentations and place each deck in `research`, `learning`, or `plans` based on its purpose. Keep editable Markdown at `raw/<section>/<slug>/slides.md` and local assets under `raw/<section>/<slug>/assets/`. Set `marp: true` and a meaningful `title` in the frontmatter. Check `marp --version` first. If Marp CLI is missing, ask the user to install it globally with `npm install -g @marp-team/marp-cli`. Build with `npm run build:deck -- <section> <slug>`; commit the raw source and `<section>/<slug>/` output together.
-
-Keep decks easy to scan: a white canvas, dark sans text, thin lines, plenty of empty space, and only a little color to mark the current state. Use one idea per slide and short labels or fragments instead of paragraphs. Show actual code, tables, or product screens when they explain the point faster than prose. A slide should make sense at a glance and need little effort to read. Use a brief question or section title as an occasional pause.
-
-Build explanations from the plain case, then add one relevant layer at a time. Show real examples and field layouts when they carry the idea: for network topics, this can mean packet headers, source and destination addresses in braces, and the fields that change, rather than only boxes and arrows. Label illustrative data when real data is unavailable. Highlight every changed value, label, or path in each step; do not let muted text change unnoticed.
-
-Keep the title at the same top position on every content slide. Center question and section slides vertically, with or without a short subtitle. Use the same type scale and spacing within each slide type throughout a deck.
-
-For concepts and flows, draw simple diagrams with Rough.js. Use plain boxes, arrows, handwritten-feeling lines, and direct labels. Keep them deliberately rough and useful, without glossy icons, gradients, shadows, or decorative illustrations. Give each actor or operation a consistent color; use a stronger accent only for the path or state under discussion. Put short annotations next to the relevant part of the diagram.
-
-Choose the pace that makes the idea easiest to follow. Keep a slide static when it reads at a glance. For a process with several states, reuse the same diagram across a few slides and change or highlight one step at a time. Use a brief Marp transition only when it clarifies the sequence. Let the complete state remain visible when it helps the explanation. Avoid decorative motion and honor reduced-motion preferences.
-
-Marp references: [CLI](https://github.com/marp-team/marp-cli) and [slide transitions](https://github.com/marp-team/marp-cli/blob/main/docs/bespoke-transitions/README.md).
+- Use Marp. Keep the Markdown at `raw/<section>/<slug>/slides.md` and its assets at `raw/<section>/<slug>/assets/`. Set `marp: true` and a `title` in the frontmatter.
+- Check `marp --version`. When Marp CLI is missing, ask the user to install it with `npm install -g @marp-team/marp-cli`.
+- Build with `npm run build:deck -- <section> <slug>`. Commit the source and the output together.
+- Keep slides calm: a white canvas, dark sans text, thin lines, much empty space and little color. Put one idea on each slide, with short labels.
+- Start with the plain case, then add one layer at a time. Highlight each changed value or path. For a flow, use the same diagram on a few slides and change one step at a time.
+- Keep each slide title at the same top position. Center a question or section slide.
+- Use a Marp transition only when it makes the order clearer. Honor reduced motion.
 
 ## Publish
 
-Before publication, review all new or changed source and generated files. Never publish PII; remove private names, contact details, addresses, IDs, and personal records from `raw/` and public output. Ask the user about unexplained high-entropy data, including token-like strings, encoded blobs, or binaries, and leave it out until confirmed safe. Do not rely on `.gitignore` to catch sensitive content.
-
-Run `gh auth status` before publication. For a new direct HTML page, use the `gh api` PUT command in `llms.txt`; include the existing file SHA when updating. For a generated or multi-file artifact, use `gh repo clone tanmoysrt/sites.tanmoysarkar.me`, then commit and push the source and generated files. Do not use raw token-based HTTP publishing. Publish only when the user has asked for it. Confirm the public URL works before reporting success.
+1. Review each new or changed file in `raw/` and in the built output for PII and secrets.
+2. Run `gh auth status`.
+3. In a checkout (`gh repo clone tanmoysrt/sites.tanmoysarkar.me`), pull `main`, add the source and the built page, commit and push.
+4. Wait for the Pages workflow. Then open the public URL, such as `https://sites.tanmoysarkar.me/plans/<slug>/`, and confirm that it works.

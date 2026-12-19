@@ -1,0 +1,177 @@
+---
+title: Site rename reliability
+lead: Pilot tests the internet before a rename, calls Central without DNS when it must, and retries in the same task. Each new site then gets its chosen name within about 2 minutes, and no site stays stuck.
+kind: Plan
+date: 2026-12-17
+links:
+  - label: "central#1262"
+    href: https://github.com/frappe/central/pull/1262
+  - label: "pilot#1079"
+    href: https://github.com/frappe/pilot/pull/1079
+---
+
+<Stats>
+  <Stat value="3%" label="renames with a failure" />
+  <Stat value="2" label="sites stuck now" />
+  <Stat value="95%" label="target: renamed within 2 minutes" />
+</Stats>
+
+## Status
+
+Parts 1 and 2 are in review ([central#1262](https://github.com/frappe/central/pull/1262), [pilot#1079](https://github.com/frappe/pilot/pull/1079)). Part 3 is written and tested. Part 4 is proposed. Nothing is deployed.
+
+The goal: each new site gets its chosen name within about 2 minutes. No site stays stuck, and an error means a real problem.
+
+| Part | Repository | State |
+| --- | --- | --- |
+| 1. Central: retry without stuck sites | `frappe/central` | <Tag info>In review</Tag> |
+| 2. Pilot: test the internet, then retry in the same task | `frappe/pilot` | <Tag info>In review</Tag> |
+| 3. Call Central without DNS | `frappe/central`, `frappe/cargo` | <Tag ok>Written and tested</Tag> |
+| 4. Central: check the admin domain task | `frappe/central` | <Tag>Proposed</Tag> |
+
+## The problem
+
+**Central** is the Frappe Cloud control app. **Pilot** is the program that manages the sites on each server. A new server starts from an image that already has a site with the name `site.local`. When the customer opens the site for the first time, Central asks Pilot to rename it to the name that the customer chose.
+
+Central asks a few seconds after the server starts. At that time, the server often cannot use DNS yet. DNS finds the address of a host name, and Pilot needs it 2 times to call Central.
+
+![Today. Central asks the Pilot API for the rename. The Pilot API calls Central to check the name, and this call needs DNS. Then the rename task calls Central to set the route, and this call also needs DNS.](today.png "Today. Each red step fails when DNS is not ready.")
+
+About 3% of the renames between 26 October and 17 December 2026 recorded a failure. Central now hides most early refusals with retries, but a retry can wait 5 minutes or more. Some failures get no retry, and those sites stay stuck until a person acts.
+
+### Causes of failure
+
+| Cause | Share of failures | State |
+| --- | ---: | --- |
+| 401: the server clock was behind, so Pilot refused the token from Central | 54% | Fixed for new servers on 14 December |
+| The rename task failed. The probable cause is the route step. The logs are gone. | 24% | Parts 1, 2 and 3 |
+| The server was deleted while Central retried | 12% | False error. Part 1 |
+| 503, a lock held by the hourly backup, or a cut connection | 10% | Part 1 |
+
+The clock fix works. From 8 to 14 December, 24% to 40% of the new servers each day gave a 401 in their first 15 minutes. From 15 to 17 December, none did. Servers made before the fix still give some 401 errors until they get a new Pilot.
+
+## The design
+
+Pilot first tests that the server can reach the internet. Then it does the rename. If DNS is not ready, the call to Central uses an address that came with the server. If Central still gives no answer, Pilot tries again in the same task. Central retries only what the task cannot solve, such as a lock.
+
+![After the change. Central asks the Pilot API for the rename, and the API queues it. The task first opens a connection to 1.1.1.1 or 8.8.8.8. Then it does the rename, and tries again if Central gives no answer. Central checks the name and sets the route.](after.png "After the change. The green parts are new behavior.")
+
+## Part 1. Central: retry without stuck sites
+
+Repository: `frappe/central`. In review. All 118 tests of the site test module pass, and the new tests fail on the old code.
+
+- Central retries and checks each minute, not every 5 minutes.
+- It retries 401, 409, 422, every 5xx, a timeout and a cut connection.
+- Before a retry, it looks for a rename task that Pilot already accepted. So a lost answer does not start a second rename.
+- It stops without an error when the server was deleted.
+- It writes 1 error when a rename still fails 60 minutes after the first login.
+
+A name that is already in use also returns 409, with the code `site_name_conflict`. A retry cannot fix this, so Central stops at once and shows the error.
+
+## Part 2. Pilot: test the internet, then retry in the same task
+
+Repository: `frappe/pilot`. In review. The rename task gets 2 new steps.
+
+```python title="RenameSiteTask"
+class RenameSiteTask(Task):
+    def run(self) -> None:
+        self.require_production_privileges()
+        self.wait_for_internet()   # new: 1.1.1.1 or 8.8.8.8
+        self.rename_site()         # new: tries again if Central gives no answer
+```
+
+1. **Internet test.** Pilot opens a connection to `1.1.1.1` or `8.8.8.8`. One answer is enough. Each try has a limit of 2 seconds, and Pilot tries again after 1 second. After 60 seconds without an answer, Pilot continues. A firewall can block these addresses and still let the server reach Central.
+2. **Rename.** Pilot does the rename steps of today.
+3. **Retry in the same task.** The internet test uses addresses, so it can pass before DNS works. If the route step then fails because Central gives no answer, Pilot waits 5 seconds and does the rename again.
+
+Pilot starts no new try later than 2 minutes after the task started. Then the task fails with a clear message, and Central sends the rename again.
+
+- The retry is safe. The route step comes before Pilot moves the site, so a failed try changes nothing on the site.
+- Pilot retries only when the domain provider gives no answer. The provider shows this with the new exit code `75`. A name that is refused or reserved stops the task at once.
+- The rename request also checks the name with Central. If that check gets no answer, the request queues the task anyway. Central checks the name again in the route step.
+- The admin domain task gets the same test and the same retry. In a sample of 45 servers, this task failed on 8 because the route call got no answer in 30 seconds.
+- A server that does not use Central skips the internet test.
+
+<Details summary="Why a connection and not the ping command">
+
+The site image starts from Ubuntu 24.04 minimal, and the package list of that image has no `ping`. A TCP connection to port 443 on the same addresses gives the same answer. It needs no new package and no extra rights. Central also uses port 443.
+
+</Details>
+
+<Details summary="Why IPv4 is always there on a new server">
+
+Atlas, which runs the servers, gives each one a default IPv4 route through the NAT of its host. Central asks for this access each time it makes a server. A server with its own public IPv4 address uses that address instead. A customer can turn the access off later, but the first rename is done by then.
+
+</Details>
+
+## Part 3. Call Central without DNS
+
+Repositories: `frappe/central` and `frappe/cargo`. Written and tested.
+
+Pilot calls Central through a small command in the image, `bench-domain-provider`. The command already reads the URL of Central from the **server metadata**. A server reads this data from a local address, so it needs no DNS. Central can put its own IP address there too.
+
+```text title="Server metadata"
+pilot-central-address = {"host": "dashboard.frappe.io", "ipv4": ["<address 1>", "<address 2>"]}
+```
+
+1. Central asks DNS for its own name and keeps all the public addresses in its cache for 1 hour. It does not cache an empty answer.
+2. When Central makes a server, it adds all these addresses to the metadata. If it has none, it adds nothing.
+3. The command asks DNS first, with a limit of 2 seconds.
+4. If DNS gives no answer, the command tries each address from the metadata in order, until one connects.
+5. If the metadata has no address, the command depends on DNS only, as today.
+
+- **A change of the IP address is safe.** DNS always comes first, so a server with working DNS never uses the old address. Central does not need to update old servers. A new server gets an address that is at most 1 hour old.
+- **A wrong address cannot get the token.** The command still checks the certificate for the host name of Central. In a test against the live Central, a call with no DNS took 0.14 seconds, and an address of another company failed this check.
+- **The `bootstrapped` flag of Pilot cannot decide this.** Pilot sets the flag at the first start, before the rename. At the time of the rename, the flag is already on.
+- The command reads the metadata itself, so Pilot does not need to pass an environment variable.
+- The address gets its own metadata value, because each value has a limit of 1 KiB.
+
+The command also needs a shorter limit for each call. It has 10 tries of 30 seconds, but Pilot stops it after 30 seconds. So if the first try hangs, the other 9 never run. The new limit is 8 seconds. In the logs of Central, only 2 of 5,148 route calls took longer. Central can safely get the same route request again.
+
+## Part 4. Central: check the admin domain task
+
+Repository: `frappe/central`. Proposed. Central stores the ID of the admin domain task but never reads its result. It must read the result and ask again if the task failed.
+
+## Order of work
+
+Part 1 goes first, because it helps old and new servers at once.
+
+1. Finish Part 1 and deploy it.
+2. Retry the 2 sites that are stuck now. Part 1 does not pick up a rename that already stopped.
+3. Deploy the Central half of Part 3. Old servers ignore the new metadata value.
+4. Merge Part 2 and the image half of Part 3, and build a new image. Only servers made from the new image get them.
+5. Make 1 test server from the new image and block DNS on it for 40 seconds. The rename must finish on its first try, through the address from the metadata.
+6. Do the same test with no address in the metadata. The rename must finish in the same task, with no retry from Central.
+7. Do Part 4.
+8. Measure for 7 days.
+
+### How we know it works
+
+| Check | Now | Target |
+| --- | --- | --- |
+| Sites stuck after a failed rename | 2 | 0 |
+| Renames finished within 2 minutes of the first login | Not measured. On 17 December, 25% started 45 seconds or more after the first login. | 95% |
+| Errors for deleted servers | 12% of failures | 0 |
+| New servers with a 401 in the first 15 minutes | 0% since 15 December | 0% |
+
+## Limits and other options
+
+- **Why DNS is slow is not known yet.** New servers resume from a memory snapshot that was taken with no internet. A 10-minute packet capture on 2 hosts saw no new server start, so it must run again. This plan works without the answer, but a fix there also helps every other program on the server.
+- **The task holds the site lock while it tries.** A backup that starts in those 2 minutes can be refused.
+- **Zero failures is not possible.** If Central or the proxy is down for 60 minutes, the rename stops with an error, and a person must retry it.
+
+Two other designs were considered.
+
+<Columns>
+<Card title="Rename when the server starts">
+Central puts the chosen name in the server data, and Pilot renames the site before it accepts requests. This removes most of the network calls. It is a larger change, so it is the next step only if the 95% target fails.
+</Card>
+<Card title="Only retry from Central">
+This needs no Pilot change. But each refusal costs up to 1 minute, and the admin domain task still fails.
+</Card>
+</Columns>
+
+<Sources>
+- [central#1262: Part 1, retry without stuck sites](https://github.com/frappe/central/pull/1262)
+- [pilot#1079: Part 2, test the internet, then retry](https://github.com/frappe/pilot/pull/1079)
+</Sources>

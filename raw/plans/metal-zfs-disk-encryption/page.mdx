@@ -1,0 +1,178 @@
+---
+title: Metal ZFS disk encryption
+lead: Each Metal host keeps its VM data in encrypted ZFS datasets, so a disk that leaves the server is unreadable. At boot the TPM unlocks the data. Without a TPM, Atlas unlocks it through AWS KMS. No person takes part.
+kind: Plan
+date: December 2026
+---
+
+<Stats>
+  <Stat value="5" label="encrypted datasets on each host" />
+  <Stat value="3 s" label="from locked start to unlock, in the reboot test" />
+  <Stat value="0" label="people needed at boot" />
+</Stats>
+
+The design is built and in review. It was tested on 3 development hosts and with a reboot.
+
+## What is encrypted
+
+Host setup encrypts every new host. The host does not need a TPM. A host without a TPM unlocks through Atlas at each boot. The encrypted data is the VM disks, images, kernels, VM records and guest memory.
+
+| Dataset | Encrypted | What it holds |
+| --- | --- | --- |
+| `metal/data` | <Tag ok>Yes</Tag> | Mounted at `/var/lib/metal/data`. VM records, kernels, image files, warm boot memory and staged snapshots. |
+| `metal/images` | <Tag ok>Yes</Tag> | Image volumes. |
+| `metal/vms` | <Tag ok>Yes</Tag> | VM disks. |
+| `metal/staging` | <Tag ok>Yes</Tag> | Copies of VM disks for uploads and restores. |
+| `metal/warm` | <Tag ok>Yes</Tag> | Disks for fast boots. |
+| `metal/state` | <Tag>No</Tag> | Mounted at `/var/lib/metal`. metald configuration and TLS files. metald always starts from it. |
+
+Each encrypted dataset is its own encryption root, and all 5 use the same key.
+
+### Why one data dataset
+
+metald hard-links the guest kernel and the warm memory file into the jail of each VM. A hard link cannot cross two file systems. A first version put the VM records in their own dataset, and no VM could boot.
+
+So one dataset holds all files that metald links. `machines`, `kernels`, `images` and `snapshots` in `/var/lib/metal` are symbolic links into it. No metald path changes.
+
+```text title="/var/lib/metal"
+/var/lib/metal            metal/state  (not encrypted)
+├── metald.toml, tls/
+├── data/                 metal/data   (encrypted)
+├── machines -> data/machines
+├── kernels  -> data/kernels
+├── images   -> data/images
+└── snapshots -> data/snapshots
+```
+
+## The key and its copies
+
+At setup, the host makes one random 32-byte key in `/run`, which is in memory. The host stores locked copies of the key as ZFS properties on the pool root, so the copies move with the disks. Then it deletes the key file.
+
+```mermaid caption="The key has a KMS copy on every host and a TPM copy on a host with a TPM. Both are pool properties."
+flowchart LR
+  K[Key<br/>32 bytes, memory only]
+  K -- "KMS public key" --> R[KMS copy<br/>every host]
+  K -- "seal" --> T[TPM copy<br/>TPM hosts only]
+  T --> P[(Pool properties)]
+  R --> P
+  K -- "zfs load-key" --> Z[5 encrypted datasets]
+```
+
+Each copy has its own lock and its own opener.
+
+- **KMS copy.** It is locked with the public half of an asymmetric KMS key (RSA 4096, OAEP SHA-256). The host makes no AWS call and has no AWS credentials. Atlas opens it, with `kms:Decrypt`.
+- **TPM copy.** It is locked with `systemd-creds encrypt --with-key=tpm2`. The TPM of this server opens it.
+
+The KMS copy is an envelope. It holds the key, the pool GUID and the Metal Server name:
+
+```json title="KMS copy"
+{"version": 1, "host": "<Metal Server name>", "pool_guid": "<pool GUID>", "key": "<Base64 key>"}
+```
+
+Atlas sends the key only to the server named in the envelope. metald loads it only into the pool with that GUID.
+
+## Boot
+
+metald decides at start how to unlock the data.
+
+```mermaid caption="Without a TPM, or when the unseal fails, metald serves locked until Atlas sends the key."
+flowchart TB
+  S[metald starts] --> C{Data locked?}
+  C -- "no" --> N[Mount, start normally]
+  C -- "yes" --> T{TPM copy unseals?}
+  T -- "yes" --> N
+  T -- "no TPM or fails" --> L[Locked mode]
+  L -- "Atlas sends the key" --> R[Load key, mount, exit]
+  R -- "systemd restarts metald" --> N
+```
+
+- metald checks for the TPM once, at start. It reports `has_tpm` in the host compatibility report. Atlas adds no new field.
+- After a metald restart without a reboot, the keys are still loaded, so metald only mounts the data.
+- In locked mode, metald answers health, versions, the encryption status and the unlock call. Every other route answers `503 disk_locked`. So no VM starts, migrates or imports an image while the data is locked. An old Atlas also gets an error, not an empty state.
+- VM units do not start at boot. metald starts the VMs after the unlock.
+
+## Unlock through Atlas
+
+Atlas syncs each Running host every few seconds. The unlock starts from that sync.
+
+```mermaid caption="Atlas gets the key from KMS and sends it to the locked host."
+sequenceDiagram
+  participant M as metald
+  participant A as Atlas
+  participant K as AWS KMS
+  A->>M: sync
+  M-->>A: 503 disk_locked
+  A->>A: store no capacity, queue unlock job at front
+  A->>M: GET /v1/disk-encryption
+  M-->>A: KMS copy and key ARN
+  A->>K: Decrypt
+  K-->>A: envelope
+  A->>A: check host name
+  A->>M: POST /v1/disk-encryption/unlock
+  M->>M: check pool GUID, load key, mount, exit
+```
+
+1. **Sync.** The sync gets `disk_locked`. Atlas stores no capacity sample, so placement skips the host until it unlocks.
+2. **Queue.** Atlas queues the unlock job with `at_front=True` and one job ID for each host.
+3. **Check the server.** The job continues only when the server is Running in Atlas. A retired server never gets its key.
+4. **Decrypt.** The job reads the KMS copy from metald and calls KMS Decrypt. Atlas never logs the plaintext.
+5. **Check the host.** The envelope must name this server. A host cannot get the key of another server by sending its copy.
+6. **Unlock.** metald checks the pool GUID, loads the key and mounts the data. On a TPM host, it also seals the key to the TPM. Then it exits, and systemd starts it again in normal mode.
+
+If the unlock fails, Atlas logs the error once and waits 1 hour before the next try. The key is not rotated. The same key stays, and the same KMS copy unlocks it again.
+
+## Atlas Settings
+
+The Disk Encryption section has 4 mandatory fields. The Atlas setup file gives them in an `[atlas.disk_encryption]` table.
+
+| Field | Rule |
+| --- | --- |
+| KMS Key ARN | An asymmetric RSA 4096 key for encrypt and decrypt. Read-only after the first save. |
+| KMS Public Key | The Base64 output of `aws kms get-public-key`. Read-only after the first save. |
+| Access Key ID | Needs only `kms:Decrypt` on the key. Can change. |
+| Secret Access Key | Can change. |
+
+When one of the 4 values changes, Atlas encrypts a random value with the public key. Then it asks KMS to decrypt it with the access key. One call proves 3 things: the access key works, it has `kms:Decrypt` on the key, and the public key belongs to the ARN. A wrong value fails at save, not at the next locked boot.
+
+```json title="KMS key policy statement"
+{
+  "Sid": "MetalDiskEncryptionKey",
+  "Effect": "Allow",
+  "Action": ["kms:Decrypt", "kms:GetPublicKey"],
+  "Resource": "arn:aws:kms:<region>:<account>:key/<key id>"
+}
+```
+
+## What was tested
+
+Each check ran on development hosts or with real KMS.
+
+| Check | Result |
+| --- | --- |
+| Real KMS unlock, on a test pool and a second metald | <Tag ok>Pass</Tag> A locked host got the key through real KMS Decrypt. The KMS copy of another server, and a Stopped server, did not. |
+| Credential check on save, with real KMS | <Tag ok>Pass</Tag> The correct values were accepted. A wrong access key, the public key of another key, and a public key that is not Base64 were refused. |
+| 3 development hosts encrypted in place | <Tag ok>Pass</Tag> All 17 VMs came back on the encrypted disks. VM downtime was 518 s, 688 s and 381 s, mostly the copy of about 50 GB on each host. |
+| Reboot of a host without a TPM | <Tag ok>Pass</Tag> No person took part. metald started locked, and Atlas unlocked the data through KMS 3 s later. systemd started metald again 5 s after that, and all 6 VMs ran. The full reboot took about 4.5 minutes, most of it the server boot. |
+| TPM unlock on real hardware | <Tag warn>Not tested</Tag> The development hosts have no TPM. |
+
+The reboot test also found one bug, which is fixed.
+
+<Note tone="info" title="A bug that the reboot test found">
+A first run found a bug. On a host with an older unit (`Restart=on-failure`), metald did not start again after the unlock. metald now exits with code 1 after the unlock, so both unit versions start it again.
+</Note>
+
+## Rollout
+
+ZFS cannot encrypt data that exists, so existing hosts must be set up again.
+
+1. **New hosts.** <Tag ok>Built</Tag> Setup always encrypts. The setup fails when Atlas Settings has no KMS key.
+2. **Existing production hosts.** Free one server at a time. Move its VMs to other hosts, then set it up again from the start. Then move to the next server.
+
+## Accepted risks
+
+- **Automatic unlock.** While a server is Running in Atlas, the disks of that server get the key from Atlas. A retired server (Stopped or Deleted) never gets it.
+- **Rescue boot.** The TPM copy has no boot-state binding, so another OS on the same server can unseal it.
+- **Old hosts.** A VM that moves to a host that is not set up again yet is stored there unencrypted.
+- **Object store.** Sleep snapshots and Machine images upload decrypted.
+- **Atlas down.** A locked host stays locked until Atlas is back. Running VMs on other hosts are not affected.
+- **Swap.** Swap encryption is not built yet.

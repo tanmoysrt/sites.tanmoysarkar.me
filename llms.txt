@@ -4,6 +4,10 @@ A minimal dumpyard for LLM-generated static sites. Repository: `tanmoysrt/sites.
 
 Read `skills/tanmoy-publish/SKILL.md` before turning an idea into a research document, guide, plan, presentation, demo, or other artifact for this archive.
 
+## Add a page
+
+Write the page as MDX at `raw/<section>/<slug>/page.mdx`, with its images in the same folder. Build it with the dot artifact kit (`dotkit artifact build`) into one self-contained `<section>/<slug>/index.html`. The kit sets the design, so do not write page CSS. Commit the source and the built page together.
+
 ## Add a direct HTML page
 
 Use a lowercase kebab-case slug. Write a self-contained `index.html` at `research/<slug>/`, `learning/<slug>/`, `plans/<slug>/`, or `demos/<slug>/`. Use `demos/` for small static sites and interactive examples. Keep assets in the page's folder and use relative paths. Give the page a meaningful HTML `<title>`.

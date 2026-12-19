@@ -1,0 +1,253 @@
+---
+title: SSH to an externally managed host through a Virtual Interface
+lead: Run a second sshd in the network of a Virtual Interface. You then reach the host on the interface's addresses, through the interface's firewall, with keys from a separate key file.
+kind: Guide
+date: 2026-12-18
+links:
+  - label: "Pull request #827, externally managed hosts"
+    href: https://github.com/frappe/atlas/pull/827
+  - label: "Pull request #829, Virtual Interfaces"
+    href: https://github.com/frappe/atlas/pull/829
+---
+
+## What the tenant can do
+
+Atlas can give one tenant a whole host. Atlas still sets up, syncs and updates the host, but it puts no VM on it. Such a host is an *externally managed host*. The tenant controls the power of the host and runs its own processes on it.
+
+A *Virtual Interface* gives a process on that host the network of a VM. It has its own mesh IPv6 address, an optional public IP and its own firewall. This guide uses one to run a second `sshd`.
+
+An operator assigns the host to your tenant. Then you can use these routes. Every other host answers `404`.
+
+| Operation | Route |
+| --- | --- |
+| List and read your hosts | `GET /api/atlas/hosts`, `GET /api/atlas/hosts/{id}` |
+| Control the power | `POST /api/atlas/hosts/{id}/actions/power-on`, `power-off` or `reboot` |
+| Change the tags | `PATCH /api/atlas/hosts/{id}/tags` |
+| Create, read and delete a Virtual Interface | `POST`, `GET` and `DELETE /api/atlas/virtual-interfaces` |
+| Change the network of an interface | `PATCH /api/atlas/virtual-interfaces/{id}/network` |
+
+Each request sends your token and your tenant ID. The examples below use these shell variables:
+
+```bash
+ATLAS=https://atlas.example.com
+AUTH=(-H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: 42" -H "Content-Type: application/json")
+```
+
+## Step 1: Find your host
+
+List your hosts and note the ID.
+
+```bash
+curl "${AUTH[@]}" "$ATLAS/api/atlas/hosts"
+
+{"items": [{"id": "01a0f3e4-a305-77e1-9e93-18b07224f795", "title": "host-1", "status": "running", "tags": {}}], ...}
+```
+
+`GET /api/atlas/hosts/{id}` also gives `power_state`, the hardware size, the public and private IPv4 addresses, and the WireGuard address of the host.
+
+## Step 2: Create the Virtual Interface
+
+Send the host ID and the network of the interface. Set the firewall now, so port 22 is open only to the sources that need it. Use `"auto"` to get a free public IPv4, or leave it out for no public IP.
+
+<Note tone="warn" title="Do not open port 22 to all">
+Do not use `0.0.0.0/0` in the inbound rule for port 22.
+</Note>
+
+The example allows SSH from one admin address and from the mesh range of the tenant. The interface itself can connect to any address.
+
+```bash title="Create the interface"
+curl -X POST "${AUTH[@]}" "$ATLAS/api/atlas/virtual-interfaces" --data '{
+  "host_id": "01a0f3e4-a305-77e1-9e93-18b07224f795",
+  "public_ipv4": "auto",
+  "firewall": {
+    "enabled": true,
+    "inbound": [
+      {"protocol": "tcp", "ports": "22", "cidrs": ["198.51.100.7/32", "fdaa:1:0:2a::/64"]}
+    ],
+    "outbound": [
+      {"protocol": "any", "cidrs": ["0.0.0.0/0", "::/0"]}
+    ]
+  }
+}'
+
+# 202
+{"id": "vif-42-0001", "current_state": "unknown",
+ "network_namespace_path": "/run/netns/vif-42-0001", ...}
+```
+
+Read the interface until `current_state` is `running`. It takes some seconds.
+
+```bash
+curl "${AUTH[@]}" "$ATLAS/api/atlas/virtual-interfaces/vif-42-0001"
+
+"current_state": "running",
+"network_namespace_path": "/run/netns/vif-42-0001",
+"network": {
+  "mesh_ipv6": "fdaa:1:0:2a::1",
+  "public_ipv4": "203.0.113.10",
+  ...
+}
+```
+
+Note 3 values for the next steps. The addresses and IDs on this page are examples. Use the values of your host and interface.
+
+| Value | Example | Use |
+| --- | --- | --- |
+| Network namespace path | `/run/netns/vif-42-0001` | `NetworkNamespacePath` of the unit |
+| Private IPv4 of the interface | `172.16.0.2` | First listen address. The public IPv4 forwards to it. |
+| Mesh IPv6 | `fdaa:1:0:2a::1` | Second listen address, for VMs of the same tenant |
+
+## What a login gets
+
+The steps below move `sshd` into the network of the interface. They do not move it into anything else. The files, the processes and the root user stay the host's.
+
+- A login gets a root shell on the host.
+- Root can see every process and file on the host.
+- Root can enter every network namespace on the host.
+
+![An admin laptop connects to the public IPv4 address and a tenant VM connects to the mesh IPv6 address. Both go through the interface firewall, which allows port 22 only from a few sources, to the sshd in the interface network. The sshd accepts only keys from its own key file and gives a root shell with full access to the host.](access.png "The firewall and the key file limit who gets in. A login is host root.")
+
+So treat each key in the key file of this `sshd` as a host root key.
+
+<Note tone="warn" title="A login is not limited">
+The setup limits who can reach the port and which keys work. It does not limit what a login can do.
+</Note>
+
+## Step 3: Make a key file for this sshd
+
+Run steps 3 to 5 on the host as root. Give this `sshd` its own key file. Then a key works here only when you add it to this file. The host's root keys do not work here. The keys in this file do not work on the host's own `sshd`.
+
+```bash
+install -m 0600 -o root -g root /dev/null /etc/ssh/vif-authorized_keys
+cat admin.pub >> /etc/ssh/vif-authorized_keys
+```
+
+`sshd` reads the file at each login. To add or remove a key, edit the file. No restart is necessary.
+
+## Step 4: Install the systemd unit
+
+Write the unit to `/etc/systemd/system/vif-sshd.service`. It uses the host's `/etc/ssh/sshd_config` and changes only the options in `LISTEN`, `KEYS` and `AUTH`.
+
+```ini title="/etc/systemd/system/vif-sshd.service"
+[Unit]
+Description=sshd in the network namespace of Virtual Interface vif-42-0001
+After=metal.service ssh.service
+
+[Service]
+Type=notify
+NetworkNamespacePath=/run/netns/vif-42-0001
+Environment="LISTEN=-o ListenAddress=172.16.0.2 -o ListenAddress=fdaa:1:0:2a::1 -o PidFile=/run/sshd-vif.pid"
+Environment="KEYS=-o AuthorizedKeysFile=/etc/ssh/vif-authorized_keys -o PermitRootLogin=prohibit-password"
+Environment="AUTH=-o AuthenticationMethods=publickey -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no"
+ExecStartPre=/bin/mkdir -p -m 0755 /run/sshd
+ExecStartPre=/usr/sbin/sshd -t $LISTEN $KEYS $AUTH
+ExecStart=/usr/sbin/sshd -D $LISTEN $KEYS $AUTH
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Each setting has one job:
+
+| Setting | Effect |
+| --- | --- |
+| `NetworkNamespacePath` | Runs `sshd` in the network of the interface. |
+| `ListenAddress` (2 times) | Listens only on the interface addresses, not on the host addresses. |
+| `PidFile` | Keeps the PID file apart from the host's `sshd`. |
+| `AuthorizedKeysFile` | Accepts only the keys from step 3. |
+| `AuthenticationMethods=publickey` and the 2 `=no` options | Refuses passwords and keyboard logins, also when the host config allows them. |
+| `sshd -t` before the start | Stops the start when the config is not valid. |
+| `Restart=on-failure` | After a host reboot, retries every 5 seconds until Metal has made the network of the interface again. |
+
+## Step 5: Start and check
+
+Start the unit and check that `sshd` listens on the 2 interface addresses.
+
+```bash
+systemctl daemon-reload
+systemctl enable --now vif-sshd.service
+ip netns exec vif-42-0001 ss -ltn | grep ':22 '
+# LISTEN  172.16.0.2:22
+# LISTEN  [fdaa:1:0:2a::1]:22
+```
+
+Then connect from an allowed source:
+
+```bash
+ssh -i admin root@203.0.113.10      # public IPv4
+ssh -i admin root@fdaa:1:0:2a::1    # from a VM of the same tenant
+```
+
+### Test results
+
+We ran these checks on a development host with this exact setup.
+
+| Check | Result |
+| --- | --- |
+| Key in `vif-authorized_keys`, from an allowed source | <Tag ok>Login works</Tag> |
+| Host root key that is not in `vif-authorized_keys` | <Tag ok>Refused</Tag> |
+| Key from `vif-authorized_keys` on the host's own `sshd` | <Tag ok>Refused</Tag> |
+| Password login | <Tag ok>Refused</Tag> |
+| Port 22 from the internet, when no rule allows it | <Tag ok>No connection</Tag> |
+| Port 22 from another host on the mesh, outside the allowed range | <Tag ok>No connection</Tag> |
+| Firewall change | Applied in about 0.2 seconds |
+| Metal restart while a process runs in the interface network | Same namespace, the process keeps its network |
+
+## Manage access
+
+Change the firewall of the interface to change who can connect. The `inbound` list replaces the old list, so send all inbound rules that you want to keep. Metal applies the change in less than one second.
+
+```bash
+curl -X PATCH "${AUTH[@]}" "$ATLAS/api/atlas/virtual-interfaces/vif-42-0001/network" --data '{
+  "firewall": {"inbound": [
+    {"protocol": "tcp", "ports": "22", "cidrs": ["198.51.100.7/32"]}
+  ]}
+}'
+```
+
+A new rule works at once, also for a client that is already trying to connect. A removed rule also stops SSH sessions that are open.
+
+### Remove access
+
+- To remove one person, delete their key from `/etc/ssh/vif-authorized_keys`.
+- To close the port, remove the port 22 rule. Open sessions stop too.
+- To remove the interface, first run `systemctl disable --now vif-sshd.service` on the host. Then send `DELETE /api/atlas/virtual-interfaces/vif-42-0001`. A process that still runs in the namespace loses its network.
+
+### When a person must not get host root
+
+Let them log in as a normal user with no `sudo`. A normal user cannot enter other network namespaces. Add `-o AllowUsers=<user>` to `KEYS`. Put their key in the key file of that user, not in `vif-authorized_keys`.
+
+## Control the power of the host
+
+Send a power action to the host. Add `{"force": true}` only for a host that hangs.
+
+| Action | Request | Effect |
+| --- | --- | --- |
+| Power on | `POST .../actions/power-on` | Starts the host. |
+| Power off | `POST .../actions/power-off` | Asks the operating system to shut down. |
+| Reboot | `POST .../actions/reboot` | Asks the operating system to restart. |
+| Forced power off or reboot | The same, with `{"force": true}` | Cuts the power or resets at once. Unsaved data is lost. A provider without a forced action does the normal one. |
+
+```bash
+curl -X POST "${AUTH[@]}" "$ATLAS/api/atlas/hosts/01a0f3e4-a305-77e1-9e93-18b07224f795/actions/reboot" --data '{"force": false}'
+# 202: the provider accepted the action
+
+curl "${AUTH[@]}" "$ATLAS/api/atlas/hosts/01a0f3e4-a305-77e1-9e93-18b07224f795" | jq .power_state
+# "On" or "Off"
+```
+
+- A `202` means only that the provider accepted the action. Read the host again until `power_state` is `On` or `Off`.
+- Atlas reads `power_state` live from the BMC, or from the API of the cloud provider. It is null when the host has no BMC or the read fails.
+- `power_state` can stay `On` during a reboot.
+- A `503` with the code `power_action_failed` means that the provider refused the action.
+- Atlas adds a comment with your tenant ID to the host record for each accepted action.
+
+After a reboot, Metal makes the network of each Virtual Interface again. A unit with `Restart=on-failure`, such as the one in step 4, starts again when the network is back.
+
+<Sources>
+- [Pull request #827: externally managed hosts](https://github.com/frappe/atlas/pull/827)
+- [Pull request #829: Virtual Interfaces](https://github.com/frappe/atlas/pull/829)
+</Sources>

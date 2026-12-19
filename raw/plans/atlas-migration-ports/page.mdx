@@ -1,0 +1,112 @@
+---
+title: One port for each VM migration
+lead: Each VM migration gets its own port, so up to 100 migrations can copy at the same time. Today a source host copies one VM disk at a time.
+kind: Plan
+date: 2026-12-17
+links:
+  - label: "Pull request #826"
+    href: https://github.com/frappe/atlas/pull/826
+---
+
+<Stats>
+  <Stat value="1 → 100" label="copies at the same time" />
+  <Stat value="9100–9199" label="new copy ports" />
+  <Stat value="2.8 of 50" label="Gbit/s used by one copy" />
+</Stats>
+
+## The problem
+
+Each host runs metald. In a migration, the metald on the destination copies the VM disk from the metald on the source. The source sends all disk data on one port, `9002`. It refuses every other migration until that port is free.
+
+<Figure src="today.png" alt="Today: VM 1 copies through port 9002. The source refuses VM 2 to VM 100." caption="Today, with 100 migrations from one host." />
+
+- Each refusal writes an error to the log. A drain of one host sends false alerts.
+- A VM that is already stopped stays stopped until the port is free.
+- The network is mostly idle.
+
+## The design
+
+Each migration reserves one port from `9100` to `9199` when it starts. It keeps the port until it ends.
+
+<Figure src="design.png" alt="New design: each of the 100 VMs copies through its own port, from 9100 to 9199." caption="New design, with 100 migrations from one host." />
+
+### One migration, step by step
+
+1. The destination asks the source to start, on port `9001` as today.
+2. The source locks the VM, reserves a free port such as `9117`, and saves it in the migration record.
+3. The source returns the VM details and the port.
+4. The source sends the full disk on `9117`, then the changes.
+5. The source stops the VM and sends the last changes on `9117`.
+6. The migration finishes or is cancelled. Port `9117` is free again.
+
+The start call returns the port:
+
+```json title="PUT /v1/migrations/{id}/source"
+{
+  "definition": { "vcpus": 2 },
+  "observed_state": "running",
+  "stream_port": 9117
+}
+```
+
+### Rules
+
+- A port is in use when an active migration record has it. There is no second list.
+- One lock protects the choice of a port, so two migrations never get the same port.
+- The port is open only during a copy, and accepts one connection.
+- A metald restart keeps the port, because the record is on disk.
+- A failed migration keeps its port until it is cancelled.
+- When all 100 ports are in use, the source refuses the next migration before it locks the VM. The VM keeps running, and the log line is not an error.
+
+<Note tone="warn" title="Port 9100">
+Port `9100` is also the default port of Prometheus node_exporter. Do not run node_exporter on a metald host.
+</Note>
+
+## The cost of many copies
+
+More ports do not add network or disk speed. The VM is stopped during its last copy, so a slow copy makes that stop longer.
+
+<Chart type="hbar" unit="s" title="Time to send the last 512 MiB" labels={["4 copies", "10 copies", "25 copies", "50 copies", "100 copies"]} values={[0.5, 1.2, 3.0, 6.1, 12.2]} highlight="100 copies" />
+
+These times are calculated from 35.3 Gbit/s, the benchmark for 8 streams between 2 hosts. Disks can be slower. A drain can run at most 100 parallel migrations. The default stays at 1.
+
+## Changes
+
+| Part | Today | New |
+| --- | --- | --- |
+| Start of a migration | Locks the VM, returns its details | Also reserves and returns a port |
+| Migration records | No port | Both sides save `stream_port` |
+| Limit on the source | One copy for each host | One copy for each VM |
+| Disk copy | Port `9002` | The port of the migration |
+| metald config | `transfer_port` | Removed |
+| Host firewall | `9001`, `9002` | `9001`, `9100-9199` |
+| Server drain | No limit | At most 100 |
+
+All hosts get the update together. Old and new metald versions do not work together. Atlas and its tenant API do not change.
+
+## Rollout
+
+Do these steps on staging first, then on production.
+
+1. Pause VM migrations in Atlas. Wait until none is running.
+2. Make sure that no service on the hosts uses ports `9100` to `9199`.
+3. Run Install Host Firewall on every host. The metald upgrade does not do this.
+4. Upgrade metald on every host.
+5. Check the version on every host. Then resume migrations and move one test VM.
+
+To go back, pause migrations, then install the earlier firewall rules and metald on every host.
+
+## Tests
+
+- 100 migrations copy at the same time.
+- Migration 101 waits, and its VM keeps running.
+- Two migrations never get the same port.
+- A metald restart keeps the port.
+- A finished or cancelled migration frees its port.
+
+<Sources>
+- [Source side of a migration](https://github.com/frappe/atlas/blob/develop/metal/internal/vm/migration/source.go)
+- [Disk copy](https://github.com/frappe/atlas/blob/develop/metal/internal/storage/migration_transfer.go)
+- [Migration guide](https://github.com/frappe/atlas/blob/develop/docs/compute/migration.md)
+- [Network benchmarks](https://github.com/frappe/atlas/blob/develop/docs/networking/wg-mesh/benchmarks.md)
+</Sources>

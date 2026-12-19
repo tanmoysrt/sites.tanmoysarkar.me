@@ -1,0 +1,207 @@
+---
+title: Let a tenant control the power of its own host
+lead: An externally managed host belongs to one tenant. That tenant can list it, read it, change its tags and change its power through the API. Atlas sends it no VMs and no images.
+kind: Plan
+date: 2026-12-17
+links:
+  - label: "Pull request #827"
+    href: https://github.com/frappe/atlas/pull/827
+  - label: "Needs #826 first"
+    href: https://github.com/frappe/atlas/pull/826
+---
+
+Atlas manages physical hosts that run virtual machines (VMs). Today only an operator can see a host and change its power. Some hosts now belong to one tenant. That tenant must be able to list its hosts, read their details, change their tags, and turn them on, turn them off or reboot them.
+
+Atlas calls such a host **externally managed**. The operator sets it up in the same way as all other hosts. Atlas then keeps all VMs and images away from it. The change is built in [frappe/atlas#827](https://github.com/frappe/atlas/pull/827). It is not merged yet, and it needs [#826](https://github.com/frappe/atlas/pull/826) first.
+
+## What is different on these hosts
+
+Atlas still syncs state with an externally managed host, but sends it no VMs and no images.
+
+![Atlas sends VMs, images and state to a normal host. It sends only state to an externally managed host.](hosts.png "Atlas still syncs state with an externally managed host, but sends it no VMs and no images.")
+
+The table compares the two kinds of host.
+
+| | Normal host | Externally managed host |
+| --- | --- | --- |
+| Setup, metald, WireGuard, updates | Yes | Yes, the same |
+| New VMs and migrations | Yes | Never |
+| Cached images and memory snapshots | Yes | Never |
+| Who can change its power | System Manager | System Manager, and the tenant that manages it |
+| Who can change its tags | System Manager | System Manager, and the tenant that manages it |
+| "Host down" alert | Yes | Yes, the same |
+
+## Metal Server fields
+
+A System Manager turns on the check and enters the tenant ID. Any tenant ID is allowed, also `0`. That tenant then gets access to the host. Nothing else decides the access.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `is_externally_managed` | Check | A tenant manages this host. No VM can be on it. |
+| `managed_by_tenant_id` | Int | The tenant that gets access. The form shows it when the check is on. |
+
+- **Atlas always tests both fields.** Tenant `0` can manage a host, but an empty tenant ID is also stored as `0`. Without the check, tenant 0 would manage every host.
+- **Atlas refuses the check while a VM is on the host or migrates to it.** The save takes the placement lock of the host. Thus no VM can land on the host during the save.
+
+<Note tone="warn" title="Set the check during setup">
+A new host can get a VM seconds after its setup. Set the check while the setup still runs. The Add Server dialog does not have these fields. Open the new Metal Server and set them there.
+</Note>
+
+## No VMs on these hosts
+
+Every path that chooses a host for a VM reads the same list of ready hosts. One new filter on that list removes externally managed hosts from all of these paths:
+
+- VM create and VM resize
+- Migration, also when an operator names the destination
+- Drain of a host
+- Automatic moves between hosts for sleeping VMs
+
+Three other places also skip these hosts: the check for missing capacity data, the automatic creation of new hosts, and the placement simulator. The "pool running out" alert does not count them. Their free memory would hide a real shortage.
+
+Atlas does not use the `is_in_maintenance` field for this. An operator clears that field after the work, and VMs would then land on the host.
+
+## No images on these hosts
+
+Atlas never sends a cached image or a memory snapshot image to an externally managed host.
+
+1. Atlas syncs with each host every 10 seconds. The sync contains the list of images that the host must keep.
+2. For an externally managed host, this list is empty.
+3. metald downloads images and builds memory snapshots only from this list. Thus metald downloads no images and builds no snapshots.
+
+A VM create or a migration can also bring an image to a host. The placement filter stops both. metald needs no change.
+
+A host can have images from before the operator set the check. metald then cancels its running downloads. It removes each image about 1 hour after its last use.
+
+## API for the tenant
+
+The tenant and the operator use the same power method. Only the access check is different.
+
+![Tenant 7 calls the Hosts API, which checks the owner and calls the power action. The operator uses Desk buttons that call the same power action. The power action reaches the host through its BMC or the provider API.](api.png "Both paths reach the host through its BMC or the provider API.")
+
+All routes are under `/api/atlas`.
+
+| Route | Result |
+| --- | --- |
+| `GET /hosts` | The hosts that the tenant manages. Tenant 0 still gets all hosts, as today, because host SSH access uses that list. |
+| `GET /hosts/{id}` | Details and live power state of one host |
+| `POST /hosts/{id}/actions/power-on` | Turns the host on |
+| `POST /hosts/{id}/actions/power-off` | Turns the host off |
+| `POST /hosts/{id}/actions/reboot` | Reboots the host |
+| `PATCH /hosts/{id}/tags` | Adds, changes and removes tags |
+
+The details of one host look like this. The values are examples. The response never contains the address or the credentials of the BMC.
+
+```json title="GET /api/atlas/hosts/{id}"
+{
+  "id": "01a0f3e4-a305-77e1-9e93-18b07224f795",
+  "title": "metal-osa-2-1",
+  "status": "running",
+  "power_state": "On",
+  "size": { "cpu_count": 64, "memory_mib": 524288, "disk_gib": 3500 },
+  "public_ipv4_address": "203.0.113.10",
+  "private_ipv4_address": "10.0.0.10",
+  "wireguard_ip_address": "fdab:1:a305:77e1:9e93:18b0:7224:f795",
+  "tags": { "rack": "r1" }
+}
+```
+
+`wireguard_ip_address` is the private IPv6 address of the host in the WireGuard network between hosts. It opens no new access. The host firewall still accepts SSH on it only from Atlas.
+
+<Details summary="Errors">
+
+| Status | When |
+| --- | --- |
+| `400` | A tag breaks a limit, or the request names no tag |
+| `404` | The host does not exist, belongs to another tenant, or is not externally managed |
+| `409` | The setup of the host still runs, or the host has no provider server ID |
+| `503` | The power function raised an error. The response has a short message without BMC details. The full error goes to the Atlas error log. |
+
+</Details>
+
+### SSH access
+
+SSH access does not change. Only tenant 0 can grant or revoke it, also for an externally managed host. The tenant that manages the host cannot.
+
+## Power actions and tags
+
+On our own hardware, a power action goes through the BMC. This small controller in the host works while the host is off. On AWS and Scaleway, it goes through the provider API. Atlas never uses SSH for it.
+
+- Atlas calls the power function of the configured provider. It does not check which provider that is. If the provider cannot do the action, its power function raises an error.
+- An action returns `202` when the provider accepts it. After a power on or a power off, the tenant reads the host until `power_state` changes. A reboot can leave `power_state` at `On`, so `202` only means that the provider accepted the reboot.
+- Each accepted action adds a comment to the Metal Server with the ID of the tenant that asked for it.
+
+### Force
+
+A normal power off asks the operating system to stop. A host that hangs does not answer. For this case, `power-off` and `reboot` accept `force`:
+
+```json title="POST /api/atlas/hosts/{id}/actions/reboot"
+{ "force": true }
+```
+
+The table shows the Redfish reset types. Redfish is the standard API of a BMC.
+
+| Action | Normal | With force |
+| --- | --- | --- |
+| Power off | `GracefulShutdown` | `ForceOff` |
+| Reboot | `GracefulRestart` | `ForceRestart` |
+
+A provider without a forced action does the normal one. AWS and Scaleway always do the normal action. A BMC that does not offer the forced type gets the normal type.
+
+<Note tone="warn" title="Forced actions">
+A forced action can lose data that is not on disk yet.
+</Note>
+
+### Tags
+
+A value adds or changes a tag. `null` removes it. Tags that the request does not name stay as they are.
+
+```json title="PATCH /api/atlas/hosts/{id}/tags"
+{ "role": "postgres", "old-label": null }
+```
+
+- The response is the host with its new tags.
+- The tag limits stay the same: at most 32 tags for each host.
+- The tenant can also change tags that a System Manager added.
+- Host tags decide only where VMs go. These hosts get no VMs, so a tag change there moves nothing.
+- Before a System Manager turns off the check, they must review the tags. After that, placement uses the tags again.
+
+## Risk
+
+Power access does not open the private network of other tenants. Root access on the host can.
+
+<Note tone="bad" title="Root access">
+The host holds its WireGuard key and its metald certificate, and root can read both. Give root only to a tenant that you trust.
+</Note>
+
+## What was built and tested
+
+The change has three parts:
+
+1. The fields, the checks, the placement filter, the empty image list and the alert change.
+2. `force` for power off and reboot, and one power method for Desk and the API.
+3. The API routes with tags, the generated client and the docs.
+
+The tests cover these cases:
+
+- No path can place a VM on the host, also when an operator names the host.
+- The sync sends no images to the host. It still sends them to a normal host.
+- Tenant 8 gets `404` for a host of tenant 7, on the details, power and tags routes.
+- Tenant 0 can control a host that it manages. It gets `404` for the power of a normal host.
+- Atlas refuses the check on a host that has a VM.
+- A forced action sends the forced reset type when the BMC offers it. If not, it sends the normal type.
+- A tag change keeps the tags that the request does not name.
+
+The power actions are not tested on a real BMC yet.
+
+## Not in this plan
+
+Virtual interfaces for these hosts come later, in their own plan.
+
+<Sources>
+- [Pull request with the change](https://github.com/frappe/atlas/pull/827)
+- [List of ready hosts for placement](https://github.com/frappe/atlas/blob/develop/atlas/vm/core/placement/context.py)
+- [Host sync and image list](https://github.com/frappe/atlas/blob/develop/atlas/metal_server/usage.py)
+- [Hosts API](https://github.com/frappe/atlas/blob/develop/atlas/api/routes/hosts.py)
+- [Redfish power actions](https://github.com/frappe/atlas/blob/develop/atlas/atlas/core/server_providers/generic/redfish.py)
+- [Image storage on a host](https://github.com/frappe/atlas/blob/develop/docs/storage/host-storage.md)
+</Sources>
