@@ -761,18 +761,89 @@ These checks define the required result. They have not been run.
 
 Each context has one private Layer 2 network and a fixed pair named `switch-a` and `switch-b`. Layer 2 is the shared Ethernet segment. Servers use an `802.3ad` LACP bond with `layer3+4` hashing. LACP combines links into one logical connection. The required behaviour allows both NICs to carry traffic across multiple flows. Two 25 Gbit/s NICs do not promise 50 Gbit/s for a single flow.
 
-```mermaid caption="Required switch-failure model for a server with two NICs. The backend for the cooperating switch pair is deferred."
+Even-numbered NICs connect to switch-a. Odd-numbered NICs connect to switch-b. A failed switch removes its attached paths. The other switch continues to work. Losing both switches removes guest connectivity without changing server power or directly disabling host BMC endpoints. Inter-switch failure controls are outside scope.
+
+### Host topology map
+
+Each context has its own router, switch pair, and private subnet. All contexts share the host uplink and the public prefix pool.
+
+```mermaid caption="Example host with two contexts. The ci subnet is an example of a later default. The backend for the cooperating switch pair is deferred."
 flowchart TB
-  gateway[Host context router] --> a[switch-a]
-  gateway --> b[switch-b]
-  a ---|Cooperating pair| b
-  a -->|25 Gbit/s default| nic0[nic0]
-  b -->|25 Gbit/s default| nic1[nic1]
-  nic0 --> bond[Guest bond0]
-  nic1 --> bond
+  internet((Internet)):::info
+  subgraph host[Physical host]
+    uplink[Host uplink and public prefix pool]
+    subgraph lab[Context lab: 10.1.0.0/16, MTU 9000]
+      routerLab[Router, gateway 10.1.0.1]
+      labA[switch-a]
+      labB[switch-b]
+      m1[metal-1: 2 NICs]
+      m2[metal-2: 4 NICs]
+    end
+    subgraph ci[Context ci: 10.2.0.0/16, MTU 9000]
+      routerCi[Router, gateway 10.2.0.1]
+      ciA[switch-a]
+      ciB[switch-b]
+      m3[metal-3: 2 NICs]
+    end
+  end
+  internet --- uplink
+  uplink --> routerLab
+  uplink --> routerCi
+  routerLab --> labA
+  routerLab --> labB
+  labA ---|Cooperating pair| labB
+  labA -->|nic0| m1
+  labB -->|nic1| m1
+  labA -->|nic0, nic2| m2
+  labB -->|nic1, nic3| m2
+  routerCi --> ciA
+  routerCi --> ciB
+  ciA ---|Cooperating pair| ciB
+  ciA -->|nic0| m3
+  ciB -->|nic1| m3
 ```
 
-Even-numbered NICs connect to switch-a. Odd-numbered NICs connect to switch-b. A failed switch removes its attached paths. The other switch continues to work. Losing both switches removes guest connectivity without changing server power or directly disabling host BMC endpoints. Inter-switch failure controls are outside scope.
+metal-1 cannot reach metal-3 on Layer 2. A switch fault in lab does not change ci.
+
+### Inside one server
+
+All NICs of a server join one bond. Each disk has a fixed slot. The BMC is outside the guest. This example uses the RAID 1 layout from the disk section.
+
+```mermaid caption="Example server with four 25 Gbit/s NICs and two disks. The 1 GiB EFI partition on each disk is not shown."
+flowchart LR
+  swA[switch-a]
+  swB[switch-b]
+  bmc[Fake BMC: HTTPS on host port 20000-29999]:::info
+  subgraph server[metal-2]
+    subgraph net[Network]
+      nic0[nic0]
+      nic1[nic1]
+      nic2[nic2]
+      nic3[nic3]
+      bond[bond0: 802.3ad LACP, layer3+4]
+    end
+    subgraph storage[Disks: virtio-SCSI]
+      sda[Slot 0: sda, 200 GiB]
+      sdb[Slot 1: sdb, 200 GiB]
+      md0[md0: RAID 1, ext4 /]:::ok
+      raw[sda3 and sdb3: raw data]:::muted
+    end
+  end
+  swA --> nic0
+  swB --> nic1
+  swA --> nic2
+  swB --> nic3
+  nic0 --> bond
+  nic1 --> bond
+  nic2 --> bond
+  nic3 --> bond
+  sda -->|sda2| md0
+  sdb -->|sdb2| md0
+  sda --> raw
+  sdb --> raw
+  bmc -.->|Power and inventory| server
+```
+
 
 Private MTU defaults to 9000 bytes. The first context defaults to `10.1.0.0/16` and a generated unique private IPv6 `/48`. Later defaults choose unused subnets. Private prefixes must not overlap across contexts. Gateways use the first usable IPv4 address and IPv6 `::1`. Omitted private server addresses use the next unused address and stay reserved until deletion.
 
@@ -812,11 +883,41 @@ Use the root `mirage switch` group. Switches belong to the selected context. Sel
 
 </Details>
 
-Public IPv4 and IPv6 prefixes are configured once on the host. Every context inherits the pool. Private networks remain separate. Guests can claim or move public addresses without a Mirage IP-claim command. The application owns uniqueness. Duplicate claims can cause unstable or failed reachability with no fixed winner.
+### Public prefix mapping
 
-Host forwarding must learn which context currently reaches a public destination. Identical prefix routes on separate context bridges are insufficient. Proxy ARP and NDP are relevant facilities, but the design does not yet prove a forwarding mechanism. See [Linux IP settings](https://docs.kernel.org/networking/ip-sysctl.html) and [RFC 4389](https://www.rfc-editor.org/info/rfc4389/).
+All contexts share one host pool of public prefixes. A guest claims an address inside the guest, with no Mirage command. Host forwarding must send traffic for that address to the context that claims it now.
 
-Context private network settings are immutable after creation. Multicast defaults to enabled. Its disable semantics remain parked. Guest DNS uses Google first and Cloudflare second for both IP families. Private-source outbound traffic uses NAT. Public-source traffic keeps its source address.
+```mermaid caption="Example claim and move of one public address. The host forwarding mechanism is deferred."
+flowchart LR
+  internet((Internet)):::info
+  pool[Host pool: 203.0.113.0/24 and 2001:db8:100::/48]
+  fwd[Host forwarding: learns the current context]:::warn
+  subgraph lab[Context lab]
+    m1[metal-1: claims 203.0.113.10]
+  end
+  subgraph ci[Context ci]
+    m3[metal-3: claims 203.0.113.10 after a move]
+  end
+  internet -->|To 203.0.113.10| pool
+  pool --> fwd
+  fwd -->|Before the move| m1
+  fwd -.->|After the move| m3
+```
+
+Two claims of the same address have no fixed winner. The application owns uniqueness. The prefixes above are documentation examples.
+
+<Details summary="Address rules and forwarding notes">
+
+Identical routes on each context bridge are not sufficient. Proxy ARP and NDP can help, but the mechanism is not proven. See [Linux IP settings](https://docs.kernel.org/networking/ip-sysctl.html) and [RFC 4389](https://www.rfc-editor.org/info/rfc4389/).
+
+| Traffic | Source address seen outside | Host action |
+| --- | --- | --- |
+| Guest to internet from a private address | Host address | NAT |
+| Guest to internet from a claimed public address | The public address | Forward without NAT |
+| Internet to a claimed public address | Not changed | Forward to the context that claims it now |
+| Two guests claim the same address | Not defined | No fixed winner. The application must prevent it. |
+
+</Details>
 
 ## Faults are saved component changes
 
