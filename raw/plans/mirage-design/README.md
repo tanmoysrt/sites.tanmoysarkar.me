@@ -10,4 +10,4 @@ dotkit artifact build raw/plans/mirage-design/page.mdx -o plans/mirage-design/in
 cp -R raw/plans/mirage-design/references plans/mirage-design/
 ```
 
-The dot artifact kit builds one self-contained HTML page. The references folder contains the current CLI, JSON, and provisioning specifications. Copy it with the HTML output.
+The dot artifact kit builds one self-contained HTML page. The references folder contains the CLI, JSON, provisioning specifications, and decision file. Copy it with the HTML output. The main page contains the final design. The decision file preserves historical context.
