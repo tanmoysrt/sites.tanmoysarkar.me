@@ -1,14 +1,13 @@
-# Mirage design artifact
+# Mirage - Bare metal simulator
 
-Design snapshot dated 2026-12-20, through decisions D001–D178. This page describes a product contract. It does not document an implemented simulator. One product decision remains open. Backend proof checks remain deferred.
+Final product requirements and design, dated 2026-12-20. This is an engineering specification. The simulator is not implemented. Backend mechanisms and verification checks are identified in the page.
 
 Edit `page.mdx`, then run from the archive root:
 
 ```sh
 dotkit artifact check raw/plans/mirage-design/page.mdx
 dotkit artifact build raw/plans/mirage-design/page.mdx -o plans/mirage-design/index.html
+cp -R raw/plans/mirage-design/references plans/mirage-design/
 ```
 
-The dot artifact kit compiles Markdown, components, and Mermaid diagrams to one self-contained HTML page. No custom page CSS or remote runtime dependency is needed.
-
-Source inputs: the Mirage CLI design, JSON output contract, provisioning design, and the append-only decision log through D178. Full command and output references are embedded in expandable sections of the MDX source.
+The dot artifact kit builds one self-contained HTML page. The references folder contains the current CLI, JSON, and provisioning specifications. Copy it with the HTML output.

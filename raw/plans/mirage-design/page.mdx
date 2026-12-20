@@ -1,9 +1,9 @@
 ---
-title: Mirage product and CLI design
-lead: One host simulates bare-metal servers, hardware faults, and Redfish. The product contract is ready for review.
+title: Mirage - Bare metal simulator
+lead: Final requirements and design for a simple, single-host bare-metal simulator, ready for engineering implementation.
 kind: Plan
 date: 2026-12-20
-status: review
+status: approved
 links:
   - label: go-libvirt
     href: https://github.com/digitalocean/go-libvirt
@@ -12,14 +12,14 @@ links:
 <Stats>
   <Stat value="1" label="host" />
   <Stat value="2" label="switches" />
-  <Stat value="1" label="open decision" />
+  <Stat value="1" label="binary" />
 </Stats>
 
-## Product contract
+## Motivation and scope
 
-Mirage simulates managed bare-metal servers on one physical host. Applications can test installation, hardware inventory, power control, and recovery. Each VM has simulated hardware and a Redfish endpoint. Redfish is the HTTP interface for its fake baseboard management controller, or BMC.
+Mirage lets engineers test bare-metal automation without a rack of test machines. One physical host runs small simulated servers. Applications can test installation, hardware inventory, power control, and recovery. Each server has a fake baseboard management controller, or BMC. Redfish is its HTTP management interface.
 
-This page records the design through decisions D001–D178. Nothing described here has been implemented or tested as a Mirage system. Examples specify the intended interface. They do not show commands that are available today.
+This document defines the final product requirements and design. It includes the complete CLI and data contracts. Engineers must build and verify them. Backend mechanisms marked deferred still need design. No Mirage implementation exists yet.
 
 | Mirage owns | The application owns |
 | --- | --- |
@@ -29,11 +29,7 @@ This page records the design through decisions D001–D178. Nothing described he
 | Public prefix forwarding and private address allocation | Unique public IP claims and addresses added inside guests |
 | Persistent host state and recovery after daemon restart | LVM, ZFS, guest firewall rules, and guest logs |
 
-One binary contains the daemon and CLI. Multiple contexts and servers share the host. Remote users run the CLI through SSH.
-
-<Note tone="warn" title="One decision remains open">
-The allowed commands during `creating`, `deleting`, and `unknown` still need agreement. Backend mechanisms and proof checks are deferred. Publication does not close these items.
-</Note>
+Keep Mirage small and predictable. One binary contains the daemon and CLI. One daemon owns the host. Folders and JSON hold persistent state. Component changes are explicit and remain until changed. The application owns guest setup and repair. This keeps host management and failure recovery easy to understand.
 
 ## One host and one owner
 
@@ -84,7 +80,7 @@ Apply reserve changes to future starts and allocations. Keep existing VMs and di
 
 #### Host configuration format
 
-Use this agreed JSON format at `/var/lib/mirage/config.json`:
+Use this JSON format at `/var/lib/mirage/config.json`:
 
 ```json
 {
@@ -116,7 +112,7 @@ Use this agreed JSON format at `/var/lib/mirage/config.json`:
 }
 ```
 
-Missing fields use the agreed defaults. Unknown fields and invalid values return clear errors. Install creates the file if missing and preserves an existing file.
+Missing fields use the documented defaults. Unknown fields and invalid values return clear errors. Install creates the file if missing and preserves an existing file.
 
 #### Unix socket access
 
@@ -393,7 +389,7 @@ Optional inputs:
 --public-ipv6 ADDRESS
 ```
 
-The OS defaults to `ubuntu:24.04`. Memory and disk capacities are numeric GiB. Kernel selection follows the agreed HWE policy unless overridden.
+The OS defaults to `ubuntu:24.04`. Memory and disk capacities are numeric GiB. Kernel selection follows the HWE policy unless overridden.
 
 Use `--kernel` with an exact full kernel release, such as `6.8.0-147-generic`. Require availability for the selected Ubuntu release. Reject prefixes and ranges. Return an error if unavailable, without fallback.
 
@@ -450,7 +446,7 @@ NIC identity and switch assignment remain stable. These commands do not add NIC 
 
 Manual component commands and fault presets call the same daemon operations. Reverting a fault restores its captured previous component configuration. This can overwrite a later manual limit or another fault's effects. Fault records and actual component state are reported separately.
 
-NIC impairment controls and the reported-health override are agreed.
+NIC controls include traffic impairments and a reported-health override.
 
 `nic set` options:
 
@@ -480,11 +476,11 @@ CPU, memory, PSU, fan, and temperature groups use `list`, `show`, and `set`. Use
 
 `set` changes only supplied fields. Omitted fields keep their current values. Manual changes persist until changed again or overwritten by an explicit fault reversion. These operations do not create fault records.
 
-The component controls below are agreed product requirements. Backend mechanisms remain deferred.
+The component controls below are product requirements. Backend mechanisms remain deferred.
 
 #### CPU
 
-CPU entries represent simulated sockets. Report cores, threads, NUMA association, and health. The reported-health override is agreed. Do not expose CPU capacity controls, throttling presets, CPU error injection, or CPU error presets.
+CPU entries represent simulated sockets. Report cores, threads, NUMA association, and health. A reported-health override changes reporting only. Do not expose CPU capacity controls, throttling presets, CPU error injection, or CPU error presets.
 
 | Set option | Meaning |
 | --- | --- |
@@ -494,7 +490,7 @@ Use `server resize` for CPU counts and topology. Do not duplicate those options 
 
 #### Memory
 
-Report each DIMM's identity, GiB capacity, NUMA node, state, and error counters. State, ECC controls, and the health override are agreed.
+Report each DIMM's identity, GiB capacity, NUMA node, state, and error counters. State, ECC controls, and health are configurable.
 
 Do not add memory speed or MT/s limiting controls. This feature is not required.
 
@@ -507,11 +503,11 @@ Do not add memory speed or MT/s limiting controls. This feature is not required.
 
 Use `--error none` to stop future ECC error injection. Do not undo delivered errors or erase error counters.
 
-Failed DIMMs have the agreed live fault effects and are excluded from next-boot usable memory. Recovery does not hot-add memory or restart the guest. Use stopped-server resize and topology input to change the hardware layout.
+Failed DIMMs have live fault effects and are excluded from next-boot usable memory. Recovery does not hot-add memory or restart the guest. Use stopped-server resize and topology input to change the hardware layout.
 
 #### PSU
 
-Report each supply's state, input power, voltage readings, and redundancy status. The PSU controls below are agreed.
+Report each supply's state, input power, voltage readings, and redundancy status. The controls below change PSU configuration.
 
 Use synthetic normal readings of 230 V input and 12 V output. Default voltage jitter is 0 V.
 
@@ -530,7 +526,7 @@ Voltage readings and health overrides affect reporting without automatically fai
 
 #### Fan
 
-Report each fan's identity, operational state, speed, and health. The fan controls below are agreed.
+Report each fan's identity, operational state, speed, and health. The controls below change fan configuration.
 
 Create five fans by default: `fan-0` through `fan-4`. Use a synthetic normal reading of 5000 RPM.
 
@@ -544,7 +540,7 @@ Change only supplied fields. Recovery requires explicit changes. Do not automati
 
 #### Temperature
 
-Report each sensor's identity, associated component, reading, and health. The temperature controls below are agreed.
+Report each sensor's identity, associated component, reading, and health. The controls below change temperature reporting.
 
 Provide an inlet sensor and one sensor per CPU socket, DIMM, and disk. Synthetic normal readings are 25 degrees Celsius for inlet, 40 for CPU, 35 for DIMM, and 30 for disk. These are simulation defaults. Do not model automatic heating or cooling.
 
@@ -557,7 +553,7 @@ Readings and reported health stay as set until explicitly changed. High temperat
 
 Keep temperature controls in this group. Do not add another generic sensor setter with the same editable fields.
 
-- Reported-health overrides are agreed for CPU, memory, disks, NICs, PSUs, fans, and temperature sensors. They change reporting only. Operational fields control availability, errors, and performance. Health overrides do not clear faults or counters.
+- Reported-health overrides are available for CPU, memory, disks, NICs, PSUs, fans, and temperature sensors. They change reporting only. Operational fields control availability, errors, and performance. Health overrides do not clear faults or counters.
 - Error percentages are from 0 to 100. Zero disables that error setting.
 - Error rates are nonnegative events per second. Error mode `none` removes the configured error condition.
 - Latency and jitter are durations such as `50ms`. Zero removes the setting.
@@ -648,7 +644,7 @@ Performance settings can change while running. Sector sizes are fixed for a disk
 
 After successful replacement, delete the old backing file and preserve its identity history. Retain the old file and error details if replacement fails.
 
-Disk error percentages, added latency, predictive-failure controls, and the reported-health override are agreed.
+Disk controls include error percentages, added latency, predictive failure, and reported health.
 
 `disk set` options:
 
@@ -669,7 +665,7 @@ Capacity and sector geometry remain creation or replacement inputs. Do not add d
 
 #### Mirage provisioning design
 
-Selected design: temporary Ubuntu installation boot with Curtin. Recorded on 2026-12-20 in decision D105.
+Use a temporary Ubuntu installation boot with Curtin.
 
 This is a design document. No provisioner has been implemented or tested.
 
@@ -683,7 +679,7 @@ The application receives a minimally configured server. It checks guest readines
 
 - Declared CPU, RAM, NUMA, DIMM, NIC, and disk configuration.
 - Official Ubuntu release and optional kernel override.
-- Explicit partition schema or the agreed default EFI and ext4 root layout.
+- Explicit partition schema or the default EFI and ext4 root layout.
 - Generated hostname, mandatory root password, and network configuration.
 - Optional user cloud-init from a file or base64 content.
 
@@ -723,7 +719,7 @@ Before the first normal boot:
 
 Keep the final disk controller placement and UEFI variable store stable between installation and normal boot.
 
-The installer uses Mirage-controlled configuration. Do not execute user-supplied guest setup in the installer. User cloud-init runs in the installed OS under the agreed user-responsibility policy.
+The installer uses Mirage-controlled configuration. Do not execute user-supplied guest setup in the installer. User cloud-init runs in the installed OS under the user-responsibility policy.
 
 #### Completion and failure
 
@@ -802,17 +798,17 @@ Creation options:
 --multicast=true|false
 ```
 
-Use the agreed unused private subnet defaults and private MTU 9000 when omitted. Public prefixes come from host configuration.
+Use unused private subnet defaults and private MTU 9000 when omitted. Public prefixes come from host configuration.
 
 Each context owns one network. Multicast defaults to enabled. Guest DNS defaults to Google primary and Cloudflare secondary: IPv4 `8.8.8.8` and `1.1.1.1`, plus IPv6 `2001:4860:4860::8888` and `2606:4700:4700::1111`.
 
 Context network configuration is immutable after creation. This includes private subnets, gateways, DNS, MTU, and multicast policy. Recreate the context to change this configuration. Switch runtime controls and server component operations remain available. Multicast disabling details stay deferred.
 
-Do not add DNS overrides until requested. Keep the agreed default resolvers and the user cloud-init option.
+Use the default resolvers. User cloud-init can change guest DNS.
 
 Use the root `mirage switch` group. Switches belong to the selected context. Select it through `--context` or the saved context selection. Do not require a positional context name.
 
-`switch list` shows the two managed switches. `show SWITCH` reports one switch's ports and state. Use `set SWITCH --state up|down` to change its runtime state. This command format is agreed. The managed pair is fixed. Do not expose switch creation or deletion.
+`switch list` shows the two managed switches. `show SWITCH` reports one switch's ports and state. Use `set SWITCH --state up|down` to change its runtime state. The managed pair is fixed. Do not expose switch creation or deletion.
 
 </Details>
 
@@ -866,7 +862,7 @@ Exact targets use repeated `--component ID`, or repeated `--slot N` for disks. `
 
 #### Memory presets
 
-These preset names, health settings, and default rates are agreed. Use the `memory-` prefix to match the component command group. Keep individual stick IDs such as `dimm-0`.
+Use the `memory-` prefix to match the component command group. Keep individual stick IDs such as `dimm-0`.
 
 | Preset | Component changes |
 | --- | --- |
@@ -878,7 +874,7 @@ For ECC presets, default `--error-rate` to 1 event per second per selected DIMM.
 
 #### Disk presets
 
-These preset names, mappings, and defaults are agreed.
+Preset defaults and effects follow.
 
 | Preset | Component changes |
 | --- | --- |
@@ -891,7 +887,7 @@ These preset names, mappings, and defaults are agreed.
 
 Allow error percentages to be overridden through the matching component option names.
 
-For `disk-slow`, use these agreed random defaults when no slowdown parameters are supplied:
+For `disk-slow`, use these random defaults when no slowdown parameters are supplied:
 
 | Setting | Random default |
 | --- | --- |
@@ -909,7 +905,7 @@ Reverting the disconnect reattaches the retained original disk. Do not treat rep
 
 #### NIC presets
 
-These preset names, mappings, default values, and target selection rules are agreed.
+Preset defaults, effects, and target selection follow.
 
 | Preset | Component changes |
 | --- | --- |
@@ -932,7 +928,7 @@ Use the same target rules as disk presets. Repeat `--component ID` for exact NIC
 
 #### PSU presets
 
-These preset names, mappings, defaults, and target selection rules are agreed.
+Preset defaults, effects, and target selection follow.
 
 | Preset | Component changes |
 | --- | --- |
@@ -946,11 +942,11 @@ Use `--input-voltage` or `--output-voltage` to choose readings for undervoltage 
 
 Use the same target selection as disks and NICs. Repeat `--component ID` for exact supplies. Use `--count N` for distinct random eligible supplies. Omit both to select one random eligible supply. Reject duplicate targets or combining exact targets with count.
 
-Voltage presets change readings and health without automatically failing supplies. Failure and input loss affect power availability. Keep the agreed redundant PSU and power recovery behaviour.
+Voltage presets change readings and health without automatically failing supplies. Failure and input loss affect power availability. Keep the redundant PSU and power recovery behavior.
 
 #### Fan presets
 
-These preset names, mappings, defaults, and target selection rules are agreed.
+Preset defaults, effects, and target selection follow.
 
 | Preset | Component changes |
 | --- | --- |
@@ -965,7 +961,7 @@ Neither preset automatically raises temperatures, throttles CPUs, or powers off 
 
 #### Temperature presets
 
-These preset names, mappings, default readings, and target selection rules are agreed.
+Preset readings, effects, and target selection follow.
 
 | Preset | Component changes |
 | --- | --- |
@@ -989,7 +985,7 @@ Both presets affect reported readings and health. They do not automatically chan
 
 #### Switch preset
 
-Keep one agreed switch preset: `switch-down`. It invokes the same state change as `mirage switch set SWITCH --state down`.
+Keep one switch preset: `switch-down`. It invokes the same state change as `mirage switch set SWITCH --state down`.
 
 A down switch makes all attached NIC links unavailable. The other switch keeps working. Switching both down removes connectivity through both simulated switches without changing machine power or directly disabling BMC endpoints.
 
@@ -1001,7 +997,7 @@ Do not add inter-switch link presets.
 
 #### BMC presets
 
-These preset names, mappings, and defaults are agreed.
+Preset defaults and effects follow.
 
 | Preset | Component changes |
 | --- | --- |
@@ -1081,6 +1077,30 @@ Server status reports VM execution or operation state. Hardware health is separa
 
 `power-on` and `power-off` are safe to repeat in the requested state. `shutdown` and `reboot` deliver graceful requests. They do not wait for guest completion and never silently escalate. `reset` immediately resets a powered-on server. `power-cycle` powers off, waits 5 seconds by default, and attempts power-on. `--delay` changes that wait.
 
+The permissions below apply alongside normal operation prerequisites.
+
+<Details summary="Commands allowed by server state">
+
+| Server state | Allowed changes |
+| --- | --- |
+| `creating` | None. Let the accepted creation operation finish or fail. |
+| `running` | Component and fault operations, disk hot-swap, power actions, and server deletion. CPU and RAM resize remain prohibited. |
+| `stopped` | Component and fault operations, disk operations, resize, power-on, power-cycle, and deletion. Power-off and shutdown succeed without changes. Reboot and reset require running. |
+| `paused` | Component and fault operations, disk operations, power-off, power-cycle, and deletion. No resize, power-on, shutdown, reboot, or reset. Use power-cycle to restart execution. |
+| `deleting` | None. The accepted deletion owns cleanup. A repeated delete returns CONFLICT while deletion continues. |
+| `failed` | Server deletion only. Preserve failed creation data for inspection. Do not retry creation or boot a partial installation. |
+| `unknown` | None. Return UNAVAILABLE for changes until daemon reconciliation determines the state. |
+
+Return CONFLICT for other commands prohibited by a known state. Do not queue a prohibited command to run after the state changes. Recheck state under the required resource lock before applying changes. Keep normal component validation, target identity checks, reservations, and power prerequisites.
+
+Apply these rules to CLI and Redfish changes. Component setters and server-targeted fault create, revert, and clear follow their server's permissions. Known stopped or paused state does not remove a component operation's own prerequisites. Read-only inspection does not bypass authentication or resource existence checks.
+
+Before context deletion, validate that each child server permits deletion. If any child is creating, deleting, or unknown, reject before deleting any child. Do not use context deletion to cancel active creation or bypass unknown state. Existing resource locks still prevent conflicting work during deletion.
+
+Keep context switch controls scoped to the context. Do not add pause, resume, force, cancel, wait, or manual reconciliation commands. Automatic reconciliation and explicit fault recovery retain their existing rules.
+
+</Details>
+
 <Details summary="Full power action semantics and outage recovery">
 
 These are server actions, not injected faults. They do not create fault IDs or clear hardware faults.
@@ -1139,9 +1159,9 @@ Mirage assigns the port and password. There is no creation option to choose a BM
 
 Use HTTPS with a generated, persistent self-signed certificate. The local application can trust the certificate provided through the CLI. Support Basic authentication and Redfish session login. Keep sessions in memory and require clients to log in again after a daemon restart.
 
-The agreed `bmc set` options are `--state available|unavailable` and `--latency DURATION`. Unavailable makes Redfish unreachable without powering off the machine. Available restores access only when sufficient PSU power is available. Latency adds response delay, and zero removes it. Settings persist until explicitly changed.
+The `bmc set` options are `--state available|unavailable` and `--latency DURATION`. Unavailable makes Redfish unreachable without powering off the machine. Available restores access only when sufficient PSU power is available. Latency adds response delay, and zero removes it. Settings persist until explicitly changed.
 
-The BMC is a singleton, so it does not need a component selector. Complete PSU loss can still make it unavailable under the agreed power model.
+The BMC is a singleton, so it does not need a component selector. Complete PSU loss can still make it unavailable under the power model.
 
 Use HTTPS Basic authentication or Redfish sessions. Sessions live in memory and end on daemon restart. Inventory includes System, Processors, Memory, Network, Storage, Chassis, Manager, Logs, and Sessions. Chassis reports PSUs, voltages, fans, temperatures, and redundancy. Storage reports simulated disks, not guest software RAID health.
 
@@ -1209,7 +1229,7 @@ Design contract, 2026-12-20. These outputs are not implemented.
 
 #### Common rules
 
-Use snake_case field names. Keep a field's type consistent between commands. Clients can ignore additional output fields. Keep unknown input fields invalid under the agreed input validation policy.
+Use snake_case field names. Keep a field's type consistent between commands. Clients can ignore additional output fields. Keep unknown input fields invalid under the input validation policy.
 
 Resource lists return arrays. An empty list returns `[]`. Show, create, and set return resource objects. Use the same resource shape for creation and later inspection. Lists can return the documented summary shape.
 
@@ -1259,7 +1279,7 @@ Server summaries contain these fields:
 
 Server show and create return the detailed resource. It adds `topology`, `addresses`, `components`, `bmc`, and `active_faults` to the summary.
 
-Use the agreed input topology shape for `topology`. Address fields describe Mirage's configured addresses. They do not claim to list every alias added inside the guest. Use nullable `private_ipv4`, `private_ipv6`, `public_ipv4`, and `public_ipv6` fields inside `addresses`.
+Use the input topology shape for `topology`. Address fields describe Mirage's configured addresses. They do not claim to list every alias added inside the guest. Use nullable `private_ipv4`, `private_ipv6`, `public_ipv4`, and `public_ipv6` fields inside `addresses`.
 
 The `components` object contains arrays named `cpu`, `memory`, `disk`, `nic`, `psu`, `fan`, and `temperature`. Their entries match the corresponding component show results. The `active_faults` array contains fault summaries.
 
@@ -1330,7 +1350,7 @@ Install and uninstall return `installed` and `running` booleans. Errors follow t
 
 #### Errors and timeouts
 
-Use the accepted error envelope and codes in `cli.md`. Embedded `last_error` values use the inner error object without another outer error key.
+Use the error envelope and codes defined in the CLI contract. Embedded `last_error` values use the inner error object without another outer error key.
 
 For partial fault failure, include `details.fault_id` and `details.targets`. Return each target's result, including completed changes and errors.
 
@@ -1354,11 +1374,11 @@ Keep the host-wide log budget independent of fault records and resource metadata
 
 Default logs and events to the last 100 retained records. `--tail N` changes the count. `--follow` streams new records after that tail. Use `--tail 0 --follow` for new records only. The default managed log budget is 1 GiB across the host. Mirage purges old data itself.
 
-## Open work and handover
+## Engineering handover
 
-One product decision remains: agree which commands are allowed in each server state, especially `creating`, `deleting`, and `unknown`. Existing rules still apply, including powered-off CPU/RAM resize and serialized mutations. Do not treat this artifact as approval for new state rules.
+Implement the contract in this page. Keep component operations, CLI commands, and Redfish actions consistent. Examples illustrate the contract. They do not replace validation rules. Backend choices must produce the required guest-visible effects.
 
-The following work is deferred to backend design and implementation verification. It is not an implementation phase plan.
+The following checks define completion criteria for the engineering work. None has passed in a Mirage implementation yet. They are not an implementation phase plan.
 
 | Work | Required evidence |
 | --- | --- |
@@ -1370,11 +1390,32 @@ The following work is deferred to backend design and implementation verification
 | Crash recovery and budgets | No duplicate allocations or destructive replay. Exact VM overhead and filesystem accounting are defined. |
 | Parked network policy | Define multicast disabling without breaking required control traffic. |
 
-This page consolidates the CLI, JSON, provisioning, and decision documents. The source includes expanded references. Append new decisions to `decision.md`. Backend choices must preserve the accepted guest-visible behaviour.
+The expandable sections contain the complete requirements. Download the CLI, JSON, and provisioning specifications below for use during implementation.
 
-<Note tone="info" title="No implementation claim">
-The artifact has been checked as a document and rendered as a web page. Those checks do not verify a simulator, provisioner, network backend, or hardware fault mechanism.
-</Note>
+<Details summary="Requirement index and source documents">
+
+| Area | Final design |
+| --- | --- |
+| Host control | One host, one binary, one daemon, root-only Unix socket, go-libvirt, and qcow2 disks. |
+| Guest setup | Managed Ubuntu installation, root login, cloud-init, and startup without a guest readiness wait. |
+| Hardware | CPU sockets, NUMA nodes, DIMM placement, disk hot-swap, and stopped-only CPU/RAM resize. |
+| Storage | Explicit disk declarations, a partition schema, Linux software RAID, and raw partitions. Guest software owns repair. |
+| Network | One private L2 network per context, a switch pair, an LACP bond, and host-wide public prefixes. |
+| BMC | One fake Redfish BMC per server, with its own host port and persistent credentials. |
+| Faults | Presets call component operations. Saved configuration supports explicit revert. Clear closes only the record. |
+| State | Read access in every state. State rules and resource locks control changes. Recovery reconciles saved and observed resources. |
+| Resources | CPU overcommit, bounded RAM and storage allocation, fixed reserves, and size-bounded log retention. |
+
+Download the current source documents:
+
+- [CLI requirements and all command options](references/cli.md)
+- [JSON output contract](references/json-output.md)
+- [Selected provisioning design and required checks](references/provisioning.md)
+- [Editable artifact source and build instructions](https://github.com/tanmoysrt/sites.tanmoysarkar.me/tree/main/raw/plans/mirage-design)
+
+Keep unsupported guest-visible faults explicit. Do not report success with a sensor-only substitute. Keep control local and state in files. Replacements stay blank. Guest software handles repair.
+
+</Details>
 
 <Sources>
 - [go-libvirt: selected Go interface to libvirt](https://github.com/digitalocean/go-libvirt)
