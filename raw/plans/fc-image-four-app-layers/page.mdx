@@ -1,0 +1,85 @@
+---
+title: Layers for frappe, erpnext, hrms and crm
+lead: Give each part its own layer, keyed on its inputs. Then a commit moves only its app, and the registry is the cache.
+kind: Plan
+date: 2026-12-22
+status: draft
+links:
+  - label: Image build speed plan
+    href: https://sites.tanmoysarkar.me/plans/fc-image-build-speed/
+---
+
+## Problem
+
+The image has one layer for each app, in a chain. A new frappe commit rebuilds every app layer above frappe, and the build pushes and pulls all of them again. Packages and code share one layer, so a code change also moves the packages.
+
+## Layers
+
+Each part has one owner and one cache key. `COPY --link` merges the parts, so no layer depends on the layers below it. The registry stores each layer one time, by digest.
+
+```mermaid
+flowchart LR
+  all["All groups<br/>base, py-core, frappe"]
+  app["Each app commit<br/>erpnext, hrms, crm"]
+  own["This group<br/>py-group, glue"]:::info
+  all --> image[final image]:::ok
+  app --> image
+  own --> image
+```
+
+The sizes are raw and were measured on a laptop, at a recent public commit[^1].
+
+| Layer | Cache key | Size |
+| --- | --- | ---: |
+| py-core | frappe lock, base, Python, CPU type | 1,362 MB |
+| py-group | the rest of the group lock | small |
+| frappe src | frappe commit | 154 MB |
+| frappe js | frappe lockfiles, runtime keep-list | about 580 MB |
+| erpnext src | erpnext commit | 217 MB |
+| erpnext js | erpnext lockfiles, runtime keep-list | 12 MB |
+| hrms src | hrms commit | 46 MB |
+| crm src | crm commit | 59 MB |
+| assets, for each app | app commit and the inputs its build reads | not measured |
+| glue | apps.txt, assets.json, editable install files | a few KB |
+
+hrms and crm need no JS packages at runtime, so they get no js layer.
+
+## What moves for each change
+
+Only the layers in the second column are built, pushed and pulled. All other layers keep their digest.
+
+| Change | New layers |
+| --- | --- |
+| hrms commit | hrms src, hrms assets, glue |
+| crm commit | crm src, crm assets, glue |
+| frappe commit, same packages | frappe src, frappe assets, glue |
+| frappe packages change | py-core, one time for each lock and CPU type |
+| an app adds a package | py-group, glue |
+| base change | base only |
+
+## Cache when the local cache is short
+
+The build server can delete its cache soon after a build. Each step below makes this matter less.
+
+1. **Same input, same bytes.** A rebuild uses CPU, but it pushes and pulls 0 bytes.
+2. **Parts in the registry.** Each part is also an image, tagged with its input hash. Press knows the key before the build and takes the part when it exists.
+3. **Build ahead.** For a new public commit of frappe, erpnext, hrms or crm, Press builds its parts one time for each CPU type.
+4. **Assemble, not build.** When all parts exist, Press writes a new manifest with their digests and one glue layer.
+
+## Rules
+
+- Each file path has one owner layer. The build stops when 2 layers write one file. Shared folders are allowed.
+- The group has one lock. When an app needs another version of a core package, that package moves to py-group, and py-core gets a new key.
+- Each stage writes its files under `/o` with full paths and one fixed file time, so each build server makes the same bytes.
+
+<Note tone="warn" title="Why one owner">
+In a test, 3 venvs with numpy 1.26.4, 2.1 and 2.2.6 merged with no error. `import numpy` gave 2.2.6, `pip list` gave 1.26.4, and files of all 3 versions stayed.
+</Note>
+
+## Open questions
+
+- Does `COPY --link --from=<image>` use the stored layer as it is, or does it pack and compress it again? If it packs it again, only step 4 removes that CPU cost.
+- Which inputs does the asset build of each app read? When hrms assets read frappe source, each frappe commit rebuilds them, but the push is 0 when the bytes are the same.
+- Each app adds up to 3 layers. A group with 30 apps has about 95 layers, near the Docker limit of about 125. Large groups must join src and assets for each app.
+
+[^1]: [Image build speed plan, Packages out of the code layer](https://sites.tanmoysarkar.me/plans/fc-image-build-speed/)
