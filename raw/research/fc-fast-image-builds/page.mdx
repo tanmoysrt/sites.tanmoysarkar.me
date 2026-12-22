@@ -1,0 +1,145 @@
+---
+title: Bench images in seconds, not minutes
+lead: A frappe commit builds in 8.7 s, not 451 s. Docker 20.10 pulls it in 7.8 s, not 62 s. It also runs from Press now.
+kind: Report
+date: 2026-12-22
+---
+
+<Stats>
+  <Stat value="8.7 s" label="frappe commit build" />
+  <Stat value="4.8 s" label="hrms commit build" />
+  <Stat value="7.8 s" label="pull, Docker 20.10" />
+  <Stat value="63 s" label="build in Press" />
+</Stats>
+
+## Result
+
+The test image holds frappe, erpnext, hrms and crm on version-16. Each number is for one build on the same 8 vCPU test server, with a local registry. "Today" is the Press Dockerfile, built like the agent builds it.
+
+<Compare>
+  <Change label="Build: frappe commit" before={451.2} after={8.7} unit="s" />
+  <Change label="Build: hrms commit" before={192.6} after={4.8} unit="s" />
+  <Change label="Pushed to the registry: frappe commit" before={1614} after={94.3} unit="MB" />
+  <Change label="Disk writes during the build: frappe commit" before={20742} after={364} unit="MB" />
+  <Change label="Pull on Docker 20.10: frappe commit" before={62.1} after={7.8} unit="s" />
+  <Change label="Image size, gzip" before={2295} after={1651} unit="MB" />
+</Compare>
+
+The build times include the context, the build and the push. A new bench group with the same commits takes 0.4 s with parts, because every part exists and only a new manifest is written.
+
+<Chart type="bar" unit="s" title="Build time, each scenario"
+  labels={["Cold", "hrms commit", "frappe commit"]}
+  series={[{ name: "Parts", values: [119.6, 4.8, 8.7] }, { name: "Today", values: [733.9, 192.6, 451.2] }]}
+  caption="Cold with parts leaves out the base image: 160 to 253 s, once for each set of system dependencies." />
+
+## How it works
+
+The image is a stack of parts. A part is a one-layer image in a shared parts repository. Its tag is a hash of its input, so a part that exists is never built or pushed again. The final image is a new manifest that lists the base layers and the part layers. No layer is copied.
+
+```mermaid caption="One build: only the missing parts are made, then the manifest is written."
+flowchart LR
+  press[Press build]:::info --> check{Part tag in the registry?}
+  check -->|yes| assemble
+  check -->|source, assets| write[Tar in memory]:::ok
+  check -->|packages, translations| bake[BuildKit bake]
+  write --> assemble[Write manifest: base, parts, glue]:::ok
+  bake --> assemble
+  assemble --> image[(Group image)]
+```
+
+The source and asset parts need no build step. The agent writes them as tar streams from the git checkout and from the app's prebuilt asset archive, compresses them with pigz and uploads them. BuildKit builds only the Python packages, the JS packages, the editable installs and the translations.
+
+| Part | Size, gzip | Changes when |
+| --- | ---: | --- |
+| base (system packages, Python, Node, Chromium) | 794 MB | a dependency version changes |
+| py-core (packages of frappe's lock) | 497 MB | frappe's packages change |
+| js-frappe, js-erpnext (node_modules) | 61 + 9 MB | yarn.lock changes |
+| src-&lt;app&gt; (code and a depth-1 .git) | 28 to 87 MB | each commit |
+| assets-&lt;app&gt; (from the published archive) | 2 to 17 MB | each commit |
+| editable-&lt;app&gt;, locale-&lt;app&gt; | under 1 MB | version or translations change |
+| py-group (packages of the other apps) | 12 MB | the group's packages change |
+| glue (apps.txt, assets.json, config) | under 1 MB | each image |
+
+Big parts that change rarely come first. Docker 20.10 pulls every layer above the first changed layer again, so this order keeps a pull small.
+
+## Push and pull
+
+A commit pushes only its own parts: 39 MB for hrms, 94 MB for frappe. Today it pushes 417 MB and 1,614 MB. The pull follows the same rule.
+
+<Chart type="bar" unit="s" title="Pull on Docker 20.10, each on top of the previous image"
+  labels={["First pull", "hrms commit", "frappe commit"]}
+  series={[{ name: "Parts", values: [25.3, 2.8, 7.8] }, { name: "Today", values: [73.6, 19.7, 62.1] }]}
+  caption="docker:20.10-dind with overlay2 on the test server. Local registry, so the times have no network delay. A second run gave 40.4 s for the first pull of parts." />
+
+Docker 20.10 cannot pull zstd layers. It fails with "invalid tar header". So all parts use gzip and Docker schema-2 media types.
+
+## Disk load
+
+The parts build writes much less, and for a short time. Today a frappe commit writes 20.7 GB and keeps the disk near 1 GB/s for many seconds. With parts it writes 0.36 GB in 9 s.
+
+<Chart type="line" unit="MB/s" title="Disk writes during a frappe commit build, highest second in each 10 s"
+  labels={["0 s", "10 s", "20 s", "30 s", "40 s", "50 s", "60 s", "70 s", "80 s", "90 s", "100 s", "110 s", "120 s", "130 s", "140 s", "150 s", "160 s", "170 s", "180 s", "190 s", "200 s", "210 s", "220 s", "230 s", "240 s", "250 s", "260 s", "270 s", "280 s", "290 s", "300 s", "310 s", "320 s", "330 s", "340 s", "350 s", "360 s", "370 s", "380 s", "390 s", "400 s", "410 s", "420 s"]}
+  series={[
+    { name: "Parts", values: [307, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    { name: "Today", values: [740, 339, 847, 0, 252, 11, 211, 215, 2, 245, 209, 255, 6, 231, 208, 57, 45, 38, 186, 82, 0, 75, 180, 0, 105, 272, 99, 0, 142, 0, 0, 185, 0, 0, 269, 17, 678, 993, 585, 123, 649, 599, 25] }
+  ]}
+  caption="iostat, one sample each second. The parts build ends after 9 s." />
+
+| Build | Writes, today | Writes, parts | Peak write, today | Peak write, parts |
+| --- | ---: | ---: | ---: | ---: |
+| Cold | 34.9 GB | 12.8 GB | 1,006 MB/s | 944 MB/s |
+| hrms commit | 6.3 GB | 0.13 GB | 574 MB/s | 92 MB/s |
+| frappe commit | 20.7 GB | 0.36 GB | 994 MB/s | 307 MB/s |
+
+## Is the image the same
+
+The parts image passes the same checks as today's image. Bytes are the same on each rebuild: 3 builds of one input gave one digest.
+
+| Check | Today | Parts |
+| --- | --- | --- |
+| New site with erpnext, hrms, crm on Docker 20.10 | 103 s | 100 s |
+| /login, /hrms | 200, 200 | 200, 200 |
+| Files in assets.json served | 111 of 111 | 111 of 111 |
+| socketio | ok | ok |
+| pip check, imports, git log of each app | - | ok |
+| Translations (.mo files) | yes | yes, 41 languages |
+| Files written by 2 parts, whiteouts, folder owners | - | 0 problems in 100,969 files |
+
+## In Press
+
+Press and the agent now have a parts build path. A bench group turns it on with **Use Parts Build**. The test server is a build server in local Press, and the builds push to the Press registry (DigitalOcean).
+
+![Press desk: the build steps of a frappe commit build](press-build-steps.png "A frappe commit build in local Press. The parts steps show their seconds.")
+
+The full time of that build, from the clone to the image in the registry:
+
+| Step of a frappe commit build | Seconds |
+| --- | ---: |
+| Clone | 8.2 |
+| Validate (same as today) | 8.2 |
+| Base image (exists) | 1.2 |
+| Plan parts, download the asset archive | 2.4 |
+| Build parts: upload src and assets, 94 MB | 24.1 |
+| Assemble image | 11.8 |
+| **Whole build in Press, with job overhead** | **63** |
+
+The image then deployed to the app server f4 (Docker 28). The New Bench job took 77 s for the first, cold pull, and 19.9 s for the frappe commit. The bench came up with all processes running.
+
+<Note tone="warn" title="The registry sets the floor">
+On the DigitalOcean registry, each mount takes 0.5 s and each new blob upload takes 4 s. Assemble takes 9 to 12 s there, and 0.3 s on a registry next to the build server.
+</Note>
+
+## Changes
+
+- **press**, branch `perf/parts-build`, not committed. A Release Group check `use_parts_build`. Deploy Candidate Build sends the `Run Parts Build` job, then copies the state and time of each step from the agent job. A new agent job type.
+- **agent**, branch `perf/parts-build`, not committed. `agent/parts_builder.py` runs the job. `agent/parts_build/` holds the plan, the layers, the stages, the image assembly and a registry client with token login.
+- The build server needs `uv` and `pigz`.
+
+## Limits and next steps
+
+- An app with no prebuilt asset archive for its commit fails the build. Private apps need an asset part that runs `bench build`.
+- x86_64 only. arm64 builds take today's path.
+- Parts stay in the registry until they are cleaned. A clean-up must keep the parts of each live image.
+- Validation takes 8 s of each build. Its result depends only on the commits, so it can be kept.
+- The experiment builds have no translation parts. The Press builds have them: 31 s, once for each change of translations.
+- The experiment numbers come from a local registry. The Press numbers come from the DigitalOcean registry, from a server in Bangalore.
