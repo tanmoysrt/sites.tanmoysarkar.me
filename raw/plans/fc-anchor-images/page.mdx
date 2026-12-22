@@ -1,0 +1,180 @@
+---
+title: Anchor images, and how we clean them up
+lead: Keep an old image as the base and add only the changed files. An 854 MB weekly update becomes 20.5 MB.
+kind: Plan
+date: 2026-12-22
+status: draft
+links:
+  - label: Build report
+    href: https://sites.tanmoysarkar.me/research/fc-fast-image-builds/
+---
+
+<Stats>
+  <Stat value="20.5 MB" label="weekly download" />
+  <Stat value="4.1 s" label="pull time on f4" />
+</Stats>
+
+## The problem
+
+Docker 20.10 reuses a layer only when every layer below it is also the same. So one change near the bottom makes Docker download everything above it again, even layers that the server already has.
+
+An **anchor** is an older full image that the server already has. A new image keeps all its layers and puts the changed files on top.
+
+<Walkthrough>
+<Cells size={7} />
+<Step cells="base core js src group glue _" title="Week 1 is on the server" value="the anchor">Each cell is a layer. The bottom layer is on the left.</Step>
+<Step cells="base core2 js src2 group glue2 _" range="1..5" title="Week 2, no anchor" value="854 MB">core changed. Docker downloads it and all layers after it, also js and group, which are the same.</Step>
+<Step cells="base core js src group delta glue2" range="5..6" title="Week 2, on the anchor" value="20.5 MB">Docker finds the first 5 layers. It downloads only the deltas and the glue.</Step>
+</Walkthrough>
+
+The picture is simplified. The real test image has 42 layers, and 49 with its deltas. Glue is the small last layer with `apps.txt`, `assets.json` and the bench config.
+
+## What is in a delta
+
+A delta compares one part of the new image with the same part of the anchor. It holds the new files, the changed files and a delete marker for each removed file. Docker calls this marker a whiteout.
+
+| Part, week 2 | Full part | Delta |
+| --- | ---: | ---: |
+| py-core (Python packages) | 496.8 MB | 0.59 MB |
+| src-frappe | 76.7 MB | 2.13 MB |
+| assets-frappe | 17.3 MB | 10.64 MB |
+| src-erpnext | 83.9 MB | 6.26 MB |
+| assets-erpnext | 2.3 MB | 0.83 MB |
+
+The full update is 854 MB, because Docker also downloads the layers above py-core that did not change. On f4, the pull took 46.3 s without the anchor and 4.1 s with it.
+
+These are 2 real releases: frappe v16.63.2 to v16.64.0, and erpnext v16.61.0 to v16.62.0. In another weekly update, I compared the delta image with the full image. All 126,078 paths under `/home/frappe` were the same.
+
+## Week after week
+
+Each new image starts from the anchor, not from the image of the week before. So the layers do not pile up, and a server that missed a week still needs only the newest deltas.
+
+```mermaid caption="Weeks 2 and 3 use anchor A. Then the deltas are too large, so week 4 is a new full image, anchor B."
+flowchart TB
+  a[Week 1: anchor A]:::info --> w2[Week 2: A + deltas]
+  a --> w3[Week 3: A + deltas]
+  w3 -.->|deltas too large| b[Week 4: anchor B]:::ok
+  b --> w5[Week 5: B + deltas]
+```
+
+The deltas grow as the apps move away from the anchor. The next build is a full one, and it becomes the new anchor, when one of these is true:
+
+- The deltas pass 25% of the size of the anchor parts. This limit is a proposal and has no test yet.
+- The base changes, such as a new Python or Node version.
+- An app is removed from the group.
+
+## How a build makes it
+
+A delta is one more part in the shared parts repository, `fc-parts`. Its tag is a hash of the old and the new part, so the same delta is never made twice.
+
+<Walkthrough>
+
+```mermaid
+flowchart LR
+  press[Press]:::info --> plan[Plan parts]
+  plan --> same[Same tag as the anchor]
+  plan --> delta[Write the delta]
+  same --> assemble[Assemble]
+  delta --> parts[(fc-parts)]
+  parts --> assemble
+  assemble --> image[(Bench image)]
+```
+
+<Step show="press plan" title="Send the anchor">Press sends the part list of the group's anchor with the build.</Step>
+<Step show="plan same" title="Same part">A part with the same tag as in the anchor needs no work.</Step>
+<Step show="plan delta parts" title="Changed part">The agent compares the files with the anchor part and pushes only the delta.</Step>
+<Step show="same parts assemble image" title="Assemble">The image lists the anchor parts, then the deltas, then the glue. No layer is copied.</Step>
+
+</Walkthrough>
+
+The current parts build already does most of this. These pieces are new:
+
+| Where | Change |
+| --- | --- |
+| Deploy Candidate Build | `image_parts`: the part tags of the image, in order |
+| Release Group | `image_anchor`: a link to the build that is the anchor |
+| Agent, plan step | Compare each part tag with the anchor's list, and name the deltas |
+| Agent, build step | Write the delta from the 2 file lists. Keep the file lists on the build server |
+| Agent, assemble step | Nothing. It already takes a list of parts |
+
+Start with one anchor for each group. Later, groups with the same base and apps can link to the same anchor build. A server then downloads and stores those layers once.
+
+## Why cleanup is safe
+
+**Each image lists all its own layers.** An image on anchor A does not need the tag of A. It needs the layers, and its own list keeps them alive. So we can delete an old anchor and never break an image that uses its layers.
+
+<Walkthrough>
+
+```mermaid
+flowchart LR
+  anchor[Anchor image] --> layers[(Anchor layers)]
+  bench[Bench image] --> layers
+  bench --> deltas[(Deltas)]
+```
+
+<Step show="anchor bench layers deltas" title="Both images" value="1,653 MB">The shared layers are stored once.</Step>
+<Step show="bench layers deltas" title="Delete the anchor, then sweep" value="1,653 MB">The bench image still lists the layers. It stays complete.</Step>
+<Step show="layers deltas" title="Delete the bench image, then sweep" value="1 MB">No image lists these layers, so the sweep frees them.</Step>
+
+</Walkthrough>
+
+I measured these sizes with a real anchor and its delta image in a test registry. Docker 20.10 on a server works the same way:
+
+| Step on Docker 20.10 | Result |
+| --- | --- |
+| Pull the anchor | 4,720 MB on disk |
+| Pull the delta image too | 4,969 MB on disk, 249 MB more |
+| Run a container of the delta image, then `docker system prune -af` | The anchor's tag is gone. The container still works |
+| Remove the container, then prune again | 4.7 GB freed |
+
+## Cleanup in each place
+
+Two jobs are missing today: one for old parts, and a scheduled sweep in the registry.
+
+| Place | Today | New work |
+| --- | --- | --- |
+| App server | Every 6 hours, a job removes images that no container uses | <Tag ok>None</Tag> |
+| Registry, bench images | Each day, a job deletes images that no active bench uses. It keeps the newest one for 7 days | <Tag ok>None</Tag> |
+| Registry, `fc-parts` | Never cleaned. The daily job skips it | <Tag warn>New job</Tag> |
+| Registry, layer data | A playbook does the sweep, but I found no code that starts it | <Tag warn>Schedule</Tag> |
+| Build server | An hourly cron deletes folders in `.clones` after 5 hours. The parts cache is there too | <Tag warn>Move cache</Tag> |
+
+The new daily job for `fc-parts` keeps a part when one of these is true, and deletes the tag of every other part:
+
+- The part is in the current anchor of an enabled group.
+- A build of the last 14 days used it. The 14 days are a proposal.
+
+It reads both facts from Press, from `image_anchor` and `image_parts`. There is no usage counter that can go wrong. If a deleted part is needed again, the next build makes it again.
+
+<Note tone="warn" title="The sweep needs a pause in pushes">
+The registry sweep deletes layers that no image lists. A push that is not finished has layers and no list yet, so the sweep can delete them. Set the registry to read-only, or hold the builds, while it runs.
+</Note>
+
+## The life of one anchor
+
+This example follows anchor A, from its first build until its data is gone.
+
+<Timeline>
+  <Event time="Week 1" title="A is built" tone="info">A full image. The group links to it as its anchor.</Event>
+  <Event time="Week 2" title="A is in use" tone="ok">Each update in weeks 2 and 3 downloads only deltas. The parts of A stay in `fc-parts`.</Event>
+  <Event time="Week 4" title="B takes its place" tone="warn">The deltas are too large. The server downloads B in full, once. It now holds A and B.</Event>
+  <Event time="Week 5" title="App server frees A">The last bench on A is archived. The 6-hour cleanup removes the layers of A.</Event>
+  <Event time="Week 6" title="Registry drops A">No build has used A for 14 days. The daily jobs delete the image and part tags. The next sweep frees the data.</Event>
+</Timeline>
+
+## Limits
+
+- **First pull:** a server without the anchor downloads the anchor and the deltas.
+- **Layer count:** Docker 20.10 allows 125 layers.[^1] A group with more than about 11 apps can reach this when every part changed. This is an estimate. The fix is to put all deltas of the image in one layer.
+- **Disk:** a server holds 2 anchors from the anchor change until the old benches are archived.
+- **Early pull:** the 6-hour cleanup removes an anchor that no container uses. To pull anchors before a deploy, the cleanup must skip them by a label.
+
+The method and the cleanup rule are tested with a test tool. The Press fields, the agent changes and the new jobs are not built yet.
+
+## Open questions
+
+- Is 25% the correct limit for a new anchor? Measure the delta size of one group over 8 weekly releases.
+- Which groups can share one anchor? Count the groups with the same base and the same first apps.
+- When can the registry stop pushes for a sweep? The infrastructure team decides.
+
+[^1]: [moby v20.10.24, layer/layer_store.go line 29](https://github.com/moby/moby/blob/v20.10.24/layer/layer_store.go#L29): `maxLayerDepth = 125`.
