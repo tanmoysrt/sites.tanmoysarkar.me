@@ -54,13 +54,13 @@ The build time does not include the code download and the checks. A full build i
 
 ### The 9 layers
 
-This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top. A row can be more than one layer: each app has its own.
+This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top. The system and the tools are one layer each. Each app has up to 3 layers.
 
 | | Layer | What is in it | Who shares it on a server |
 | --- | --- | --- | --- |
 | 1 | **System** | Ubuntu, system packages, Python | Groups with the same Python version |
 | 2 | **Python core** | frappe's Python packages | Groups with the same Python version |
-| 3 | **Public apps** | Code, built JS and CSS, and app info of each app | Groups with the same first apps |
+| 3 | **Public apps** | Code, JS packages with the built JS and CSS, and app info of each app | Groups with the same first apps |
 | 4 | **Tools** | Node, Yarn, pip, bench, wkhtmltopdf | Groups with the same tool versions |
 | 5 | **Group packages** | Extra system packages, such as `ffmpeg` | Groups with the same list |
 | 6 | **Group Python** | Python packages that the other apps add | Groups with the same list |
@@ -68,7 +68,7 @@ This is the full image, from bottom to top. Shared layers are at the bottom, and
 | 8 | **Deltas** | Changed files of layers 2 to 7, and a repair layer if needed | Groups with the same change |
 | 9 | **Glue** | Small config files, such as `apps.txt` and `supervisord.conf`, and the folders for container mounts | Nobody |
 
-App info tells Python where the app is, and has the compiled translations. Environment variables are not a layer. They are in the image settings.
+App info tells Python where the app is, and has the compiled translations. Environment variables are not in the image. The bench gets them [when it starts](#environment-variables).
 
 ### The anchor
 
@@ -172,13 +172,13 @@ From bottom to top. Custom apps have the same app parts as public apps:
 | System | Ubuntu | Python version, system packages, Chromium version, refresh date |
 | Python core | The system | frappe's package list |
 | App: code | **Nothing** | Branch, commit |
-| App: JS packages | **Nothing** | `yarn.lock`, the dependencies in `package.json` |
+| App: JS packages | **Nothing** | `yarn.lock`, the dependencies in `package.json`, build arguments of the app |
 | App: published JS and CSS | **Nothing** | Repository, branch, commit |
-| App: JS and CSS that we build | Node major version | Commit, frappe's frontend files, build variables of a custom app |
+| App: JS and CSS that we build | Node major version | Commit, frappe's frontend files, build arguments of the app |
 | App: info | The system | Package files, README, licence, translations, frappe's Babel version |
 | Tools | The system | Versions of Node, nvm, Yarn, pip, bench and wkhtmltopdf |
 | Group packages | The tools | Package list, install scripts |
-| Group Python | The system, or the group packages if there are any | Python core key, extra package list, build variables |
+| Group Python | The system, or the group packages if there are any | Python core key, extra package list, build arguments of the apps |
 
 So a new Node version does not build the Python core, the app code or the JS packages again. Glue is always the last layer. It has no key, because we make it for each image. That is why `supervisord.conf` is there: a change to it is a few kB.
 
@@ -213,7 +213,7 @@ A new list starts from the last one. The list of a group starts from frappe's li
 
 ### From a commit to a server
 
-We compare the keys with the last image. **With the same key, keep the layer. With a new key, add a delta on top.** Example: a group deploys a new frappe commit. **Assets** are the built JS and CSS.
+We compare the keys with the last image. **With the same key, keep the layer. With a new key, add a delta on top.** So every update is a patch. The old patch build, which changes a running container and saves it, is not used in the new pipeline. Example: a group deploys a new frappe commit. **Assets** are the built JS and CSS.
 
 <Walkthrough>
 
@@ -232,10 +232,12 @@ flowchart LR
 <Step show="build" title="Build the new parts">All other parts are in the registry already.</Step>
 <Step show="delta" title="Make the delta">Compare the old and the new frappe. Keep only the changed files.</Step>
 <Step show="check" title="Check the result">Does the image have the correct files with the correct content? If not, add a repair layer.</Step>
-<Step show="assemble" title="Assemble">Write the list of layers. Add the glue and the environment variables.</Step>
+<Step show="assemble" title="Assemble">Write the list of layers and add the glue.</Step>
 <Step show="server" title="Pull">The server downloads the delta, the glue and the repair layer, if there is one. It has the rest.</Step>
 
 </Walkthrough>
+
+The agent on the build server uploads each new file. It first registers the hash of the file in Press, then uploads the file and checks that it is there. So Press knows every file in the registry.
 
 A delta depends only on the old part and the new part. So we build and store it once, and every group with the same change can use it.
 
@@ -253,6 +255,16 @@ A fork has the same commits as the original app, but it can publish different JS
 2. **We download only from trusted repositories.** A flag on the App Source says which ones.
 3. **We check each entry in the archive.** If a file or a link points outside its app folder, or an entry would delete a file, the build stops.
 4. **We build the assets of a custom app alone**, with only frappe, so that it cannot change another app.
+
+</Details>
+
+<Details summary="Can one app use the JS of another app?">
+
+Only the JS of frappe. We build each app alone, so a custom app that imports files from another app stays on the normal build.
+
+New versions of frappe also build the page islands, which are the Vue parts of Desk pages, for each app separately ([frappe #49270](https://github.com/frappe/frappe/pull/49270)). Version 16 does not have this change yet.
+
+The glue joins the lists of built files (`assets.json`) in the order of `apps.txt`.
 
 </Details>
 
@@ -328,18 +340,27 @@ A group or one of its apps adds a package, such as `ffmpeg`. We build the group 
 
 ### Environment variables
 
-Variables are in the image settings, so a change needs no new layer except the glue.
+They work as before for the user. The bench gets them when its container starts, and the build does not read them. So a change needs no new image, only a new container.
 
-<Layers kept={["All layers except the glue"]} added={["Glue"]} size="a few kB" />
+<Layers kept={["All layers"]} added={[]} />
 
-A few variables change a build, such as `PIP_ONLY_BINARY`. Then we also build group Python and the custom apps again. Shared parts never use the variables of a group.
+### Build arguments
 
-<Details summary="What about passwords and tokens?">
+Some apps need a value during the build, such as `NPM_TOKEN` for private npm packages. This is a new setting: **build arguments, for one app in one bench group**.
 
-Some variables are secrets: a password or token that only the build needs. For example, a custom app can use `NPM_TOKEN` to download private npm packages. Such a variable gets a **Build secret** checkbox:
+- **Only the build of that app sees them.** Python arguments, such as `PIP_ONLY_BINARY`, also go to the step that makes group Python.
+- **Only the parts that use them stay in that bench group.** The code and the app info of the app are still shared, and so are all other apps.
+- **A changed value makes a new delta** for those parts. All other layers stay.
 
-- **Checked:** only the build gets the value. It is not in a key, a layer or the image settings, so the running bench does not have it.
-- **Not checked:** the variable works as today. This is the default.
+<Layers kept={["System", "Python core", "All apps", "Tools", "Older deltas"]} added={["Delta of that app", "Group Python delta, if changed", "Glue"]} size="only the changed files" />
+
+<Details summary="Is a password or token safe there?">
+
+The value goes only to the build step that needs it. It is not in a layer, a key or the image settings. We tested this: the next step did not see the value, and it was not in the image. The key has the bench group and the time of the last change instead.
+
+A value that Vite writes into the JS is different, such as `VITE_API_URL`. Every visitor of the site can read it, so it must not be a secret.
+
+If two apps in a group have different values for the same Python argument, the build stops with a clear message.
 
 </Details>
 
@@ -386,9 +407,9 @@ It downloads the deltas that it does not have. We build nothing.
 - **The build fails:** nothing changes on the servers. The dashboard shows the failed step and its error, as today. The next build continues from the last **deployed** image, and uses the finished parts again.
 - **The deploy fails on some servers:** the servers now have different images. Each build saves which image it continues from. The other servers still get a correct bench, but they download more.
 
-### After a patch or normal build
+### After a normal build
 
-An image from a patch, an in-place update or the normal build has no record of its parts. So the next build starts from the anchor again, with fresh deltas.
+An image from the normal build, an old patch build or an in-place update has no record of its parts. So the next build starts from the anchor again, with fresh deltas.
 
 <Layers kept={["Anchor, if the server has it"]} added={["Deltas since the anchor", "Own layers", "Glue"]} />
 
@@ -438,15 +459,15 @@ stateDiagram-v2
 
 **Each day, Press does this:**
 
-1. **Remove old images.** An image stays if a bench uses it, or if it is the newest image of its group.
+1. **Remove old images.** An image stays if a bench that is not archived uses it, if a new bench waits for it, or if it is the newest image of its group for its CPU type.
 2. **Update the "last used" date** of all files in the images that remain. So no image can lose a file.
 3. **Set files to Deleting** when they are unused for 14 days. The newest anchors always stay.
-4. **Delete these files** directly in the storage bucket, then remove their records.
+4. **Delete these files** directly in the storage bucket, then remove the names of these parts and their records.
 
 **Each build follows 2 rules:**
 
-1. **Before it uses or uploads a file,** it checks the record and updates "last used". If the file is in Deleting, the build waits, then makes the file again.
-2. **After an upload,** it registers the file and checks that it is there. If not, it uploads it again.
+1. **Before it uses or uploads a file,** it registers the file in Press, or updates "last used". It never trusts a local list. If the file is in Deleting, the build waits, then makes the file again.
+2. **After an upload,** it checks that the file is there. If not, it uploads it again.
 
 A deploy or a rollback also updates "last used" before it starts.
 
@@ -459,18 +480,19 @@ File hash:  sha256:3fa9c1...
 S3 bucket:  docker/registry/v2/blobs/sha256/3f/3fa9c1.../data
 ```
 
-One request can delete up to 1,000 files. There are about 2,500 new app parts a day, so this is a small job. If S3 gives an error, the file stays in Deleting, and the next run tries again.
+One request can delete up to 1,000 files. There are about 2,500 new app parts a day, so this is a small job. If S3 gives an error, the file stays in Deleting, and we try again after a few minutes, because a build can wait for it.
 
 </Details>
 
 <Details summary="Rules for safety">
 
+- **Every file has a record**, also the package lists, the file lists and the image descriptions.
 - **One record for each file, not for each part.** Two parts can have the same file, for example when a commit does not change the JS.
 - **Only files of the new pipeline.** Press never deletes a file without a record. The Ubuntu files are marked "never delete", because old images can use them too.
 - **A daily run that fails deletes nothing.** Otherwise, used files would slowly look unused.
 - **More than 10% of all files in one run** needs the approval of a person.
-- **A build that stops halfway leaves no lost files.** It saves the hash of a file before the upload, so the file is also deleted after 14 days.
-- **The registry must not keep file information in its memory.** With that cache on, it accepted an image with a missing file.
+- **A build that stops halfway leaves no lost files.** The hash of a file is registered before the upload, so the file is also deleted after 14 days.
+- **The registry must not keep file information in its memory.** With that cache on, it accepted an image with a missing file. We check this setting on the production registry before the first delete.
 
 </Details>
 
@@ -497,12 +519,14 @@ Each app has a **preferred build server**. Its git clone, its `node_modules` and
 flowchart TB
   healthy[Healthy servers with a free slot]:::info --> any{Any?}
   any -->|No| queue[Wait in the queue]:::warn
-  any -->|Yes| work{New part or delta?}
+  any -->|Yes| work{New app commit?}
   work -->|Yes| preferred[Best server for that app]:::ok
   work -->|No| least[Least busy server]:::ok
 ```
 
-If the preferred server is full, the build goes to the second-best server for that app, then to the third. A build with nothing new only writes a list of layers, so any server can do it. It does not download the layers.
+If the preferred server is full, the build goes to the second-best server for that app, then to the third. Without a new commit, the least busy server gets the build.
+
+This choice needs only the commits. The exact keys need the files of the app, such as `yarn.lock`, so the server makes the keys after it gets the build. If all parts exist, it only writes a list of layers and does not download them.
 
 <Details summary="How do we find the preferred server?">
 
@@ -526,7 +550,7 @@ We use the app and not the bench group, because one app is often in a staging gr
 
 ### Slots
 
-A **slot** is the right to run one build on a server. Each server has a fixed number of slots, for example 6. A build that makes JS and CSS needs more CPU and memory, so it takes 2.
+A **slot** is the right to run one build on a server. Each server has a fixed number of slots, for example 12. A build that makes JS and CSS needs more CPU and memory, so it takes 2.
 
 Press counts the slots itself, so it sees a new build at once. CPU and disk numbers arrive minutes later. They are only a second check.
 
@@ -545,7 +569,7 @@ Press counts the slots itself, so it sees a new build at once. CPU and disk numb
 
 The numbers are start values. Three rules decide who goes first:
 
-1. **Builds of users**, the oldest first, with teams in turn. A retry keeps its old place.
+1. **Builds of users**, the oldest first, with teams in turn. A retry, or a build that waited for a part, keeps its old place.
 2. **A build that needs 2 slots keeps its turn.** Smaller builds do not pass it, so it cannot wait forever.
 3. **Parts that we build ahead**, such as a new frappe commit. They use only free slots, and they stop first. If a user needs that part now, it gets the priority of the user's build.
 
@@ -553,7 +577,7 @@ If the oldest build waits for 5 minutes, we get an alert. After 15 minutes, Pres
 
 <Details summary="Can two builds wait for each other forever?">
 
-No. A build first makes all the parts that it has claimed. Only then does it wait for parts of other builds, and it has no slot while it waits. So the build that makes a part never waits for the build that needs it.
+No. A build claims a part only when everything below that part is ready. So the build that makes a part never waits for another build. A build that waits has no slot and no claimed parts.
 
 If the same image is requested twice at the same time, the second request joins the first build.
 
@@ -568,15 +592,22 @@ stateDiagram-v2
   state "Waiting for a part" as waiting
   state "Assembling" as assembling
   [*] --> queued
-  queued --> building
+  queued --> building: slot free
   building --> waiting: another build makes a part
-  waiting --> assembling: part ready, slot free
-  building --> assembling
+  waiting --> queued: part ready or failed
   building --> queued: server lost
-  waiting --> queued: that part failed
+  building --> assembling: all parts ready
   assembling --> [*]
   class building,assembling info
 ```
+
+After a wait, a build can still have parts to make. Example: groups A and B both need a new Python core, because frappe changed its packages.
+
+| | Build A | Build B |
+| --- | --- | --- |
+| 1 | Makes the Python core | Waits for it, without a slot |
+| 2 | Makes its own group Python | Gets a slot again and makes **its own** group Python |
+| 3 | Assembles | Assembles |
 
 ### When something fails
 
@@ -616,18 +647,19 @@ The parts in the registry have their own cleanup: see [Registry cleanup](#regist
 
 ### Does it work?
 
-We replayed 4 days of real production builds (a weekend and 2 workdays, 19 to 22 December 2026) on 3 servers with 6 slots each. We do not know the real build time of a custom app, so we tried 3 and 5 minutes. The replay does not include builds that take 2 slots, or waits for a part:
+We replayed 4 days of real production builds (a weekend and 2 workdays, 19 to 22 December 2026) on 3 servers with 12 slots each. We do not know the real build time of a custom app, so we tried 3 and 5 minutes. Every build with a new part takes 2 slots, which is the worst case. The replay does not include waits for a part:
 
 | Case | Builds that waited | Longest wait | Earlier version of the app on the server |
 | --- | --- | --- | --- |
 | 3 minutes for each build | 0% | 18 s | 92% |
 | 3 minutes, one server down | 5% | 1.7 min | 91% |
-| 5 minutes for each build | 6% | 2.4 min | 86% |
-| 5 minutes, one server down | 42% | **72 min** | 86% |
+| 5 minutes for each build | 5% | 2.4 min | 86% |
+| 5 minutes, one server down | 42% | **71 min** | 86% |
 
-- **No server ever had more than 6 builds.** With the app order alone, without slots, one server had 10.
+- **6 slots are not enough.** With 3 minutes for each build, the longest wait was 11 minutes, and 194 minutes with one server down.
 - **Today, the earlier version is on the server in 60% of the cases.**
-- **The last row is the limit.** So we must measure the build time of custom apps before we choose the number of servers and slots. The rule: with one server down, the longest wait stays below 5 minutes.
+- **We do not know yet if one server can run 12 slots**, which is 6 JS builds at the same time. If not, we need more servers.
+- **So we measure first**, then choose the number of servers and slots. The rule: with one server down, the longest wait stays below 5 minutes.
 
 ## Limits
 
@@ -636,14 +668,18 @@ We replayed 4 days of real production builds (a weekend and 2 workdays, 19 to 22
 We turn on the new pipeline for one group at a time. These groups stay on the normal build:
 
 - **An app has only `requirements.txt`**, or needs its own JS packages when it runs.
-- **More than about 25 apps**, because Docker has a layer limit.
+- **More than about 25 apps**, because their layers alone come close to the limit of Docker.
+- **frappe v13 and older**, which is 2% of the groups, and groups with an old version of bench (5.2.1).
+- **The Python packages of its apps have a conflict** that `uv` refuses. We check this before we move a group.
+- **A custom app imports JS from another app** that is not frappe.
+- **A v16 group with page islands from several apps**, until version 16 has the [fix](https://github.com/frappe/frappe/pull/49270).
 - **ARM servers**, until they have their own anchors.
 - **A user asks for a build with "No cache"**, as today.
 
 ### Risks
 
 - **More disk on app servers.** After 11 weeks, the deltas of one group can be about 655 MB (estimate).
-- **Many layers.** 11 weeks of updates give about 106 layers (estimate), and we stop at 110. So a group with many updates can need fresh deltas before the refresh.
+- **Many layers.** An image with 4 apps starts with about 20 layers, and 11 weeks of updates give about 84 (estimate). We stop at 110. So a group with many apps or many updates can need fresh deltas before the refresh.
 - **A deleted secret stays in an old layer.** The customer must run a clean build and change the secret.
 
 <Details summary="Smaller risks">
@@ -660,20 +696,21 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 ### Phase 1: the image pipeline
 
 1. **Remove the "delta builds" option.** The new deltas replace it, and very few groups use it.
-2. **Keys, layer order and part records.** They change every part, so we do them together. The **Build secret** checkbox is also part of this step.
-3. **Anchors.** Press saves the app order and the commits for each Frappe version and Python version.
-4. **Deltas and repair.** The registry keeps a file list for each part.
-5. **Registry cleanup.** For 2 weeks, it only reports what it would delete. Then it deletes.
-6. **Assets.** The flag on the App Source, and our own build for all other apps.
-7. **ARM servers.**
-8. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
+2. **Keys, layer order and file records.** They change every part, so we do them together. The agent also uploads the files itself.
+3. **Environment variables and build arguments.** First, the agent on all servers gives the variables to the container. Then the apps that need a value in the build get their build arguments. Only then does the build stop reading the variables.
+4. **Anchors.** Press saves the app order and the commits for each Frappe version and Python version.
+5. **Deltas and repair.** The registry keeps a file list for each part. Both must also handle a layer that deletes a whole folder.
+6. **Registry cleanup.** For 2 weeks, it only reports what it would delete. Then it deletes.
+7. **Assets.** The flag on the App Source, and our own build for all other apps.
+8. **ARM servers.**
+9. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
 
 For the first groups, we also do a normal build and compare all files of the 2 images.
 
 ### Phase 2: the build scheduler
 
 1. **Measure** how long custom apps take to build, and choose the slots.
-2. **Slots, one queue and the build states.** This also works for normal builds.
+2. **Slots, one queue and the build states.** We extend the scheduler that Press has today. This also works for normal builds.
 3. **Preferred server, and each part is built once.** This needs the keys from phase 1.
 4. **Back pressure rules:** teams in turn, builds ahead, the registry stop and the alerts.
 5. **Cleanup by last use.** Then we remove the old cleanup job.
@@ -689,9 +726,10 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 | Tools above the public apps, on Docker 20.10 | <Tag ok>Tested</Tag> |
 | Registry cleanup while builds run, with a lock in a test script | <Tag ok>Tested</Tag> |
 | Delete one file on S3 storage, with registry versions 2.8 and 3.1 | <Tag ok>Tested</Tag> |
+| A build argument reaches only its own step and is not in the image, in a small test | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
 | Preferred server, slots and queue, with real production builds | <Tag warn>Simulated</Tag> |
-| Anchors, final keys, app order, group packages, asset rules, build secrets, file records in the Press database, the cleanup on the production storage, the cleanup of build servers, and the other scheduler rules | <Tag>Design</Tag> |
+| Anchors, final keys, app order, group packages, asset rules, the build argument setting, file records in the Press database, the cleanup on the production storage, the cleanup of build servers, and the other scheduler rules | <Tag>Design</Tag> |
 
 <Details summary="What we decided about the problems in the prototype">
 
@@ -706,6 +744,8 @@ The first prototype had these problems. The design now has an answer for each on
 | Yarn and the Python build tools have no fixed version | Fix them, and put the versions in the key |
 | The assets of a fork can have the same key | Repository and branch are in the key and in the archive name |
 | An archive could write outside its app | Check each entry, and stop the build |
+| The builder uploads a file before Press knows its hash | The agent registers and uploads each file |
+| An image with 4 apps has 42 layers | The system and the tools are one layer each, so about 20 layers |
 | No folders for container mounts | The glue makes them |
 | A change in `supervisord.conf` is missed | The file is in the glue |
 | One registry error stops the build | Try the call again |
