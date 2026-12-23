@@ -421,12 +421,67 @@ Docker 20.10 stops at 125 layers. When an image gets close to 110 layers, or its
 
 ### Registry cleanup
 
-Press keeps one record for each part, so it knows which images use it. When no image and no waiting build uses a part any more:
+Old parts must go, or the storage grows without end. The registry has its own full cleanup, the **garbage collection**. It reads the whole registry, which can take hours, and builds must not upload during that time.
 
-1. **Mark the part.** From now on, no new build uses it. This is fast.
-2. **Delete it later.** A background job deletes the marked parts slowly, while builds continue.
+The new pipeline does not need it. Press already knows which image uses which file, so it deletes only the unused files, each day, while builds run.
 
-We will plan the details later.
+```mermaid caption="The life of a file in the registry."
+stateDiagram-v2
+  state "Ready" as ready
+  state "Deleting" as deleting
+  [*] --> ready: uploaded and checked
+  ready --> deleting: unused for 14 days
+  deleting --> [*]: file deleted
+  class ready ok
+  class deleting warn
+```
+
+**Each day, Press does this:**
+
+1. **Remove old images.** An image stays if a bench uses it, or if it is the newest image of its group.
+2. **Update the "last used" date** of all files in the images that remain. So no image can lose a file.
+3. **Set files to Deleting** when they are unused for 14 days. The newest anchors always stay.
+4. **Delete these files** directly in the storage bucket, then remove their records.
+
+**Each build follows 2 rules:**
+
+1. **Before it uses or uploads a file,** it checks the record and updates "last used". If the file is in Deleting, the build waits, then makes the file again.
+2. **After an upload,** it registers the file and checks that it is there. If not, it uploads it again.
+
+A deploy or a rollback also updates "last used" before it starts.
+
+<Details summary="How does Press delete a file?">
+
+The registry's own delete call removes only a small link, and the data stays. So Press deletes the file in the S3 bucket behind the registry. The hash of a file gives its exact place, so there is no search:
+
+```text
+File hash:  sha256:3fa9c1...
+S3 bucket:  docker/registry/v2/blobs/sha256/3f/3fa9c1.../data
+```
+
+One request can delete up to 1,000 files. There are about 2,500 new app parts a day, so this is a small job. If S3 gives an error, the file stays in Deleting, and the next run tries again.
+
+</Details>
+
+<Details summary="Rules for safety">
+
+- **One record for each file, not for each part.** Two parts can have the same file, for example when a commit does not change the JS.
+- **Only files of the new pipeline.** Press never deletes a file without a record. The Ubuntu files are marked "never delete", because old images can use them too.
+- **A daily run that fails deletes nothing.** Otherwise, used files would slowly look unused.
+- **More than 10% of all files in one run** needs the approval of a person.
+- **A build that stops halfway leaves no lost files.** It saves the hash of a file before the upload, so the file is also deleted after 14 days.
+- **The registry must not keep file information in its memory.** With that cache on, it accepted an image with a missing file.
+
+</Details>
+
+**Test:** 16 builders and the cleanup ran at the same time on a real registry, twice for 30 seconds. We tried it with and without the build rules and the Deleting state:
+
+| Rules | Broken images | Images checked | Files deleted |
+| --- | --- | --- | --- |
+| Off | **483** | 7,113 | 11,050 |
+| On | **0** | 5,964 | 10,268 |
+
+**Images of the normal build** keep their old cleanup: Press removes their tags, and their files stay until a garbage collection. After the new pipeline starts, a garbage collection is safe only when no build uploads. Later, Press can clean the old files with the same method.
 
 ## Build scheduler
 
@@ -594,6 +649,7 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 <Details summary="Smaller risks">
 
 - **Install scripts of system packages run later than today.** A script that depends on the old order can behave differently.
+- **The storage bucket must not keep old versions of files.** With versions on, a delete only hides the file. We check this before the first delete.
 - **All servers use one registry login.** This is so today, but shared parts make it more important. A second login that can only read would be safer.
 - **The rest of a deploy is not faster yet.** On our test server, a new bench took 19.9 s, and most of that was the bench setup.
 
@@ -607,7 +663,7 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 2. **Keys, layer order and part records.** They change every part, so we do them together. The **Build secret** checkbox is also part of this step.
 3. **Anchors.** Press saves the app order and the commits for each Frappe version and Python version.
 4. **Deltas and repair.** The registry keeps a file list for each part.
-5. **Cleanup.**
+5. **Registry cleanup.** For 2 weeks, it only reports what it would delete. Then it deletes.
 6. **Assets.** The flag on the App Source, and our own build for all other apps.
 7. **ARM servers.**
 8. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
@@ -631,9 +687,11 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 | Repair layer, with real frappe layers and 200,000 random updates | <Tag ok>Tested</Tag> |
 | What each part depends on | <Tag ok>Tested</Tag> |
 | Tools above the public apps, on Docker 20.10 | <Tag ok>Tested</Tag> |
+| Registry cleanup while builds run, with a lock in a test script | <Tag ok>Tested</Tag> |
+| Delete one file on S3 storage, with registry versions 2.8 and 3.1 | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
 | Preferred server, slots and queue, with real production builds | <Tag warn>Simulated</Tag> |
-| Anchors, final keys, app order, group packages, asset rules, build secrets, part records, both cleanups, and the other scheduler rules | <Tag>Design</Tag> |
+| Anchors, final keys, app order, group packages, asset rules, build secrets, file records in the Press database, the cleanup on the production storage, the cleanup of build servers, and the other scheduler rules | <Tag>Design</Tag> |
 
 <Details summary="What we decided about the problems in the prototype">
 
