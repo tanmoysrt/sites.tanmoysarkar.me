@@ -551,6 +551,7 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <p>A delta depends only on the old part and the new part. So we build and store it once, and every group with the same change can use it.</p>
 <h3 id="published-js-and-css">Published JS and CSS</h3>
 <p>Some apps publish their built JS and CSS for each commit. Their release opens for deploy when these files are ready. If the files are missing or late, we build them ourselves. Only the built files go into the layer.</p>
+<p>The result is a part in the registry, so other groups use it again. This is the job of the asset store today, so we remove the asset store.</p>
 <details><summary>How do we stop bad files from a fork?</summary><p>A fork has the same commits as the original app, but it can publish different JS and CSS. So we have 4 rules:</p><ol>
 <li><strong>The repository is in the key</strong>, so a fork gets its own part.</li>
 <li><strong>We download only from trusted repositories.</strong> A flag on the App Source says which ones.</li>
@@ -676,6 +677,7 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <li><strong>Cleanup.</strong></li>
 <li><strong>Assets.</strong> The flag on the App Source, and our own build for all other apps.</li>
 <li><strong>ARM servers.</strong></li>
+<li><strong>Remove the asset store.</strong> The normal build still uses it, so we do this when most groups are on the new pipeline.</li>
 </ol>
 <p>For the first groups, we also do a normal build and compare all files of the 2 images.</p>
 <h3 id="what-is-tested">What is tested</h3>
