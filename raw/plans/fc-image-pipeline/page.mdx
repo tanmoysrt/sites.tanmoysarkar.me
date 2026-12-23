@@ -97,7 +97,7 @@ flowchart LR
 
 This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top. The system and the tools are one layer each.
 
-Each app has 3 layers: its code, its built JS and CSS, and its **app info**. App info tells Python where the app is, and has the compiled translations. A few apps, such as frappe and erpnext, also have a layer with JS packages that they need when they run.
+Each app has 3 layers: its code, its built JS and CSS, and its **app info**. App info tells Python where the app is, and has the compiled translations. If the main `package.json` of an app has `dependencies`, such as in frappe and erpnext, these JS packages are one more layer.
 
 | | Layer | What is in it | Who shares it on a server |
 | --- | --- | --- | --- |
@@ -217,7 +217,7 @@ From bottom to top. Custom apps have the same app parts as public apps:
 | App: code | **Nothing** | Branch, commit |
 | App: JS packages | **Nothing** | `yarn.lock`, the dependencies in `package.json`, build arguments of the app |
 | App: published JS and CSS | **Nothing** | Repository, branch, commit |
-| App: JS and CSS that we build | Node major version | Commit, frappe's frontend files, build arguments of the app |
+| App: JS and CSS that we build | Node major version | Commit, frontend files of frappe and of its `required_apps`, build arguments of the app |
 | App: info | The system | Package files, README, licence, translations, frappe's Babel version |
 | Tools | The system | Versions of Node, nvm, Yarn, pip, bench and wkhtmltopdf |
 | Group packages | The tools | Package list, install scripts |
@@ -525,15 +525,15 @@ A fork has the same commits as the original app, but it can publish different JS
 1. **The repository and the branch are in the key** and in the name of the saved archive, so a fork gets its own part.
 2. **We download only from trusted repositories.** A flag on the App Source says which ones.
 3. **We check each entry in the archive.** If a file or a link points outside its app folder, or an entry would delete a file, the build stops.
-4. **We build the assets of a custom app alone**, with only frappe, so that it cannot change another app.
+4. **We build the assets of a custom app alone**, with only frappe and its `required_apps`, so that it cannot change another app.
 
 </Details>
 
 <Details summary="Can one app use the JS of another app?">
 
-Only the JS of frappe. We build each app alone, so a custom app that imports files from another app stays on the normal build.
+Yes, if it names that app in `required_apps` in its `hooks.py`. We build each app with frappe and its required apps. Without the name there, the build fails with "file not found".
 
-New versions of frappe also build the page islands, which are the Vue parts of Desk pages, for each app separately ([frappe #49270](https://github.com/frappe/frappe/pull/49270)). Version 16 does not have this change yet.
+A change in the frontend files of a required app then also builds the JS of this app again.
 
 The glue joins the lists of built files (`assets.json`) in the order of `apps.txt`.
 
@@ -601,7 +601,24 @@ Another app adds, updates or removes a package. Only group Python changes. The P
 
 ### Apps that need other versions
 
-`uv`, the tool that installs our Python packages, picks one version that works for all apps. If no version works, the build stops and shows the error from `uv`. If the Python core has a different version, group Python deletes that one and adds the correct one.
+`uv`, the tool that installs our Python packages, picks one version that works for all apps. If the Python core has a different version, group Python deletes that one and adds the correct one.
+
+Sometimes no version works for all apps. Today, the build passes and the last app wins, so another app can break later. The new pipeline stops and shows the problem:
+
+```text title="Example: frappe needs a newer click than the app acme_crm"
+Because you require click>=8.4.1,<8.5.dev0 and click==7.0,
+we can conclude that your requirements are unsatisfiable.
+```
+
+**The user sees this before the deploy.** We run the check when an app is added or has a new release. For 4 real apps it took 4.6 s the first time, and less than 0.1 s with a cache. The user can then fix the app, or [opt out](#which-groups-use-the-normal-build) of the new pipeline.
+
+<Details summary="Where does the check run?">
+
+It runs on a build server and not on the Press server, because `uv` can run code of an old app with `setup.py` to read its packages. It gets the Python build arguments of the apps, for private packages.
+
+The result is the exact package list. The build uses this same list, so the versions do not change between the check and the build.
+
+</Details>
 
 ### New system package
 
@@ -940,18 +957,17 @@ We replayed 4 days of real production builds (a weekend and 2 workdays, 19 to 22
 
 ## Limits
 
-### Why a group is on the normal build
+### Which groups use the normal build
 
-We turn on the new pipeline for one group at a time. These groups stay on the normal build:
+The new pipeline will be the default for most groups, also for existing ones. We start with a few groups and then move the others. A group can **opt out** and use the normal build again.
 
-- **An app has only `requirements.txt`**, or needs its own JS packages when it runs.
-- **More than about 25 apps**, because their layers alone come close to the limit of Docker.
+These groups stay on the normal build for now:
+
+- **More than about 25 apps**, which is 1.9% of the groups. Their layers alone come close to the limit of Docker.
 - **frappe v13 and older**, which is 2% of the groups, and groups with an old version of bench (5.2.1).
-- **The Python packages of its apps have a conflict** that `uv` refuses. We check this before we move a group.
-- **A custom app imports JS from another app** that is not frappe.
-- **A v16 group with page islands from several apps**, until version 16 has the [fix](https://github.com/frappe/frappe/pull/49270).
 - **ARM servers**, until they have their own anchors.
-- **A user asks for a build with "No cache"**, as today.
+
+A single build with "No cache" also uses the normal build, as today.
 
 ### Risks
 
@@ -973,7 +989,7 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 ### Phase 1: the image pipeline
 
 1. **Remove the "delta builds" option.** The new deltas replace it, and very few groups use it.
-2. **Keys, layer order and file records.** They change every part, so we do them together. The agent also uploads the files itself.
+2. **Keys, layer order and file records.** They change every part, so we do them together. The agent also uploads the files itself. The early check of the Python packages and the opt-out setting are part of this step.
 3. **Environment variables and build arguments.** First, the agent on all servers gives the variables to the container. Then the apps that need a value in the build get their build arguments. Only then does the build stop reading the variables.
 4. **Anchors.** Press saves the app order and the commits for each Frappe version and Python version.
 5. **Deltas and repair.** The registry keeps a file list for each part. Both must also handle a layer that deletes a whole folder.
@@ -982,7 +998,7 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 8. **ARM servers.**
 9. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
 
-For the first groups, we also do a normal build and compare all files of the 2 images.
+For the first groups, we also do a normal build and compare all files of the 2 images. Then the new pipeline becomes the default.
 
 ### Phase 2: the build scheduler
 
