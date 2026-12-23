@@ -10,7 +10,9 @@ links:
     href: https://sites.tanmoysarkar.me/research/fc-fast-image-builds/
 ---
 
-## The problem
+## The idea
+
+### The problem
 
 A bench runs the Frappe apps of a customer from a Docker image. A **bench group** is a set of benches with the same apps. Press builds one image for the group and deploys it to the servers.
 
@@ -23,7 +25,7 @@ An image is a pile of **layers**, and each layer holds files. A server downloads
 <Step cells="system python frappe apps delta glue" range="4..5" title="New: put the change on top">The old layers stay. The server downloads a small layer with the changed files, and the glue.</Step>
 </Walkthrough>
 
-## The solution
+### The solution
 
 <Columns>
 <Card title="1. Build once" tone="info">
@@ -343,7 +345,9 @@ Some variables are secrets: a password or token that only the build needs. For e
 
 ### Node, pip or other tool version
 
-We build the tools again, and a delta with the new files. If the group has system packages, they are built on the tools, so we build those and group Python again too. If the result is the same, it needs no delta. Without system packages, group Python is built on the system and does not change. A new Node major version also builds the JS and CSS of apps that do not publish them.
+We build the tools again, and a delta with the new files.
+
+If the group has system packages, they are built on the tools, so we build those and group Python again too. If the result is the same, it needs no delta. Without system packages, group Python is built on the system and does not change. A new Node major version also builds the JS and CSS of apps that do not publish them.
 
 <Layers kept={["System", "Python core", "All apps", "Tools", "Group layers", "Older deltas"]} added={["Tools delta", "Glue"]} size="at most about 150 MB" />
 
@@ -390,9 +394,9 @@ An image from a patch, an in-place update or the normal build has no record of i
 
 ### Server or registry failure
 
-- **A build server is lost:** nothing is lost. The parts and their file lists are in the registry.
+- **A build server is lost:** no data is lost. The parts and their file lists are in the registry. Its builds go [back to the queue](#when-something-fails).
 - **Two build servers make the same part:** we keep the first one. Each image saves the exact hash of its parts.
-- **The registry does not answer:** each call tries again a few times. Then the build stops with a clear message. Running benches continue.
+- **The registry does not answer:** each call tries again a few times. Then the build stops with a clear message. With the [build scheduler](#build-scheduler), it waits in the queue and continues later. Running benches continue.
 
 ## Over time
 
@@ -415,14 +419,160 @@ The new anchor has security updates, newer commits and the current app order. At
 
 Docker 20.10 stops at 125 layers. When an image gets close to 110 layers, or its deltas pass 1 GB, we replace its old deltas with fresh ones from the anchor. The anchor stays.
 
-### Cleanup
+### Registry cleanup
 
-Press keeps one record for each part, so it knows which images use it. When no image uses a part any more:
+Press keeps one record for each part, so it knows which images use it. When no image and no waiting build uses a part any more:
 
 1. **Mark the part.** From now on, no new build uses it. This is fast.
 2. **Delete it later.** A background job deletes the marked parts slowly, while builds continue.
 
 We will plan the details later.
+
+## Build scheduler
+
+This is phase 2. The scheduler gives each build to one of our own build servers. We never build on app servers or customer servers. We plan 3 build servers with a 1 TB disk each.
+
+The registry already shares all finished parts. The scheduler does the rest: it uses the files that a server already has, it never gives a server too much work, and it keeps the queue fair.
+
+### Which server gets the build
+
+Each app has a **preferred build server**. Its git clone, its `node_modules` and its last version are there. The scheduler uses these rules in order:
+
+```mermaid caption="Load decides which servers are allowed. The app decides which of those is best."
+flowchart TB
+  healthy[Healthy servers with a free slot]:::info --> any{Any?}
+  any -->|No| queue[Wait in the queue]:::warn
+  any -->|Yes| work{New part or delta?}
+  work -->|Yes| preferred[Best server for that app]:::ok
+  work -->|No| least[Least busy server]:::ok
+```
+
+If the preferred server is full, the build goes to the second-best server for that app, then to the third. A build with nothing new only writes a list of layers, so any server can do it. It does not download the layers.
+
+<Details summary="How do we find the preferred server?">
+
+We use [rendezvous hashing](https://en.wikipedia.org/wiki/Rendezvous_hashing). Press makes a hash of the app source and each server name. This gives one score for each server, and the highest score wins:
+
+| App | build-1 | build-2 | build-3 | Order |
+| --- | --- | --- | --- | --- |
+| acme_crm | **94** | 39 | 13 | build-1, build-2, build-3 |
+| acme_hr | 22 | **98** | 45 | build-2, build-3, build-1 |
+| shop_pos | 30 | 69 | **85** | build-3, build-2, build-1 |
+
+- **There is nothing to store.** The same app always gets the same order.
+- **A server stops:** only its apps move, each to its next server.
+- **We add a server:** about 1 of 4 apps move to it. The others stay.
+- **A bigger server** gets a higher weight, so it is preferred for more apps.
+- **Several new apps in one build:** the app that is slowest to build decides.
+
+We use the app and not the bench group, because one app is often in a staging group and a production group. ARM servers have their own order and queue.
+
+</Details>
+
+### Slots
+
+A **slot** is the right to run one build on a server. Each server has a fixed number of slots, for example 6. A build that makes JS and CSS needs more CPU and memory, so it takes 2.
+
+Press counts the slots itself, so it sees a new build at once. CPU and disk numbers arrive minutes later. They are only a second check.
+
+### Back pressure
+
+**Back pressure** means that when a part of the system is full, new work waits in Press. We never send more work to a server than it can do, and we never drop a build of a user.
+
+| When this is full or slow | What the scheduler does |
+| --- | --- |
+| **All slots** | The build waits in one queue in Press. The dashboard shows its place |
+| **CPU, memory or disk speed** of a server | No new builds there above 85%. Builds start again below 70% |
+| **Disk space** of a server | No new builds there until the cleanup has made space |
+| **The same part** is in progress in another build | Wait for that part, and give the slot back |
+| **The registry** | Fewer uploads at the same time. If it is down, all builds wait and keep their finished parts |
+| **One team** starts many builds | Teams take turns, so one team cannot block the others |
+
+The numbers are start values. Three rules decide who goes first:
+
+1. **Builds of users**, the oldest first, with teams in turn. A retry keeps its old place.
+2. **A build that needs 2 slots keeps its turn.** Smaller builds do not pass it, so it cannot wait forever.
+3. **Parts that we build ahead**, such as a new frappe commit. They use only free slots, and they stop first. If a user needs that part now, it gets the priority of the user's build.
+
+If the oldest build waits for 5 minutes, we get an alert. After 15 minutes, Press opens an incident, as today.
+
+<Details summary="Can two builds wait for each other forever?">
+
+No. A build first makes all the parts that it has claimed. Only then does it wait for parts of other builds, and it has no slot while it waits. So the build that makes a part never waits for the build that needs it.
+
+If the same image is requested twice at the same time, the second request joins the first build.
+
+</Details>
+
+### The life of a build
+
+```mermaid caption="A build has a slot only in the blue states."
+stateDiagram-v2
+  state "Waiting for a slot" as queued
+  state "Making its parts" as building
+  state "Waiting for a part" as waiting
+  state "Assembling" as assembling
+  [*] --> queued
+  queued --> building
+  building --> waiting: another build makes a part
+  waiting --> assembling: part ready, slot free
+  building --> assembling
+  building --> queued: server lost
+  waiting --> queued: that part failed
+  assembling --> [*]
+  class building,assembling info
+```
+
+### When something fails
+
+- **A build server stops answering for 2 minutes:** its builds go back to the queue and keep their old place, and its claimed parts are free again. The next server for that app continues with the finished parts.
+- **The server comes back and finishes too:** this is safe. The key is the same, and we keep the first part.
+- **An error of our system**, such as a network error: we try again, at most 3 times, with a longer wait each time and on another server.
+- **An error in an app**, such as a syntax error: we do not try again. The user sees the error.
+- **3 system errors in a row on one server:** it gets no new builds, and we get an alert.
+- **The user stops a build:** its work stops and the slot is free. If another build waits for one of its parts, only that part is finished first, and the slot stays taken until then.
+- **A part fails and other builds wait for it:** if the error is in the app, these builds fail too and show the same error. If it is an error of our system, one of them makes the part.
+
+### Cleanup of a build server
+
+Today, a job deletes everything that was not used in the last 10 hours, and the server gets no builds during that time. The new rule is **least recently used first**, in small steps and only when space is necessary. Example for a disk of 1 TB:
+
+| What | Limit | Who cleans it | What goes first |
+| --- | --- | --- | --- |
+| Build cache | 700 GB | BuildKit, the builder in Docker | Old and rarely used layers |
+| Git clones, asset archives, old app versions | 150 GB | The agent | What was unused the longest |
+| Finished images | 0 GB | The agent | Each image, after its upload |
+| Free space | 150 GB | | |
+
+Rules for a safe cleanup:
+
+1. **Never delete what a running build uses.** Each build marks its files when it starts.
+2. **Start at the limit and stop at 90% of it**, so the cleanup does not run all the time.
+3. **Clean with low disk priority**, so running builds do not become slow.
+4. **Everything here is only a copy.** If we delete too much, the next build is slower, but it is still correct.
+
+<Details summary="One problem with uv and Yarn">
+
+BuildKit counts the whole download cache of `uv` or Yarn as one item. It cannot delete only the old files in it, so this cache only grows. So we start a new, empty cache each month. The old one is then unused, and BuildKit deletes it.
+
+</Details>
+
+The parts in the registry have their own cleanup: see [Registry cleanup](#registry-cleanup).
+
+### Does it work?
+
+We replayed 4 days of real production builds (a weekend and 2 workdays, 19 to 22 December 2026) on 3 servers with 6 slots each. We do not know the real build time of a custom app, so we tried 3 and 5 minutes. The replay does not include builds that take 2 slots, or waits for a part:
+
+| Case | Builds that waited | Longest wait | Earlier version of the app on the server |
+| --- | --- | --- | --- |
+| 3 minutes for each build | 0% | 18 s | 92% |
+| 3 minutes, one server down | 5% | 1.7 min | 91% |
+| 5 minutes for each build | 6% | 2.4 min | 86% |
+| 5 minutes, one server down | 42% | **72 min** | 86% |
+
+- **No server ever had more than 6 builds.** With the app order alone, without slots, one server had 10.
+- **Today, the earlier version is on the server in 60% of the cases.**
+- **The last row is the limit.** So we must measure the build time of custom apps before we choose the number of servers and slots. The rule: with one server down, the longest wait stays below 5 minutes.
 
 ## Limits
 
@@ -451,7 +601,7 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 
 ## The plan
 
-### Steps
+### Phase 1: the image pipeline
 
 1. **Remove the "delta builds" option.** The new deltas replace it, and very few groups use it.
 2. **Keys, layer order and part records.** They change every part, so we do them together. The **Build secret** checkbox is also part of this step.
@@ -464,6 +614,14 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 
 For the first groups, we also do a normal build and compare all files of the 2 images.
 
+### Phase 2: the build scheduler
+
+1. **Measure** how long custom apps take to build, and choose the slots.
+2. **Slots, one queue and the build states.** This also works for normal builds.
+3. **Preferred server, and each part is built once.** This needs the keys from phase 1.
+4. **Back pressure rules:** teams in turn, builds ahead, the registry stop and the alerts.
+5. **Cleanup by last use.** Then we remove the old cleanup job.
+
 ### What is tested
 
 | Piece | State |
@@ -474,7 +632,8 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 | What each part depends on | <Tag ok>Tested</Tag> |
 | Tools above the public apps, on Docker 20.10 | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
-| Anchors, final keys, app order, group packages, asset rules, build secrets, part records, cleanup | <Tag>Design</Tag> |
+| Preferred server, slots and queue, with real production builds | <Tag warn>Simulated</Tag> |
+| Anchors, final keys, app order, group packages, asset rules, build secrets, part records, both cleanups, and the other scheduler rules | <Tag>Design</Tag> |
 
 <Details summary="What we decided about the problems in the prototype">
 
