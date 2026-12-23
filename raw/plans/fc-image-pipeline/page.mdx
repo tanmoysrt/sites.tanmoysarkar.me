@@ -63,7 +63,7 @@ This is the full image, from bottom to top. Shared layers are at the bottom, and
 | 5 | **Group Python** | Python packages that the other apps add | Groups with the same list |
 | 6 | **Custom apps** | Private and custom apps | Usually one group |
 | 7 | **Deltas** | Changes since the first image | Groups with the same change |
-| 8 | **Glue** | `apps.txt` and the bench settings | Nobody |
+| 8 | **Glue** | `apps.txt`, the bench settings and the folders for container mounts | Nobody |
 
 App info is the small set of files that tells Python where the app is, and the compiled translations of the app. Environment variables are not a layer. They are in the image settings.
 
@@ -284,7 +284,10 @@ Variables are in the image settings, so a change needs no new layer except the g
 
 A few variables change a build, such as `PIP_ONLY_BINARY`. Then we also build group Python and the custom apps again. Shared parts never use the variables of a group.
 
-A token, such as `NPM_TOKEN`, is only a build secret. It never goes into a key or a layer.
+Some variables are secrets: a password or token that only the build needs. For example, a custom app can use `NPM_TOKEN` to download private npm packages. Such a variable gets a **Build secret** checkbox:
+
+- **Checked:** only the build gets the value. It is not in a key, a layer or the image settings, so the running bench does not have it.
+- **Not checked:** the variable works as today. This is the default.
 
 ### Python, Node or pip version
 
@@ -393,7 +396,7 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 
 ### Steps
 
-1. **Keys, clean base, app order and part records.** The first three change the keys of all parts, so we do them together. The records save the new keys.
+1. **Keys, clean base, app order and part records.** The first three change the keys of all parts, so we do them together. The records save the new keys. The **Build secret** checkbox is also part of this step.
 2. **Anchors.** Press saves the app order and the commits for each Frappe version.
 3. **Deltas and repair.** The registry keeps a file list for each part.
 4. **Cleanup.**
@@ -410,14 +413,14 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 | One delta: 126,078 files, all the same as in a full build | <Tag ok>Tested</Tag> |
 | Repair layer, with real frappe layers and 200,000 random updates | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
-| Anchors, final keys, app order, group packages, asset rules, part records, cleanup | <Tag>Design</Tag> |
+| Anchors, final keys, app order, group packages, asset rules, build secrets, part records, cleanup | <Tag>Design</Tag> |
 
 <Details summary="Problems in the prototype to fix first">
 
 - With the old "delta builds" option on, it can build the previous commit.
 - It accepts file paths from an asset archive without a check, so an archive could write outside its app.
 - Its asset key and its saved archive do not include the repository.
-- It does not make the folders for container mounts.
+- It does not make the folders for container mounts. The glue must make them.
 - A change in `supervisord.conf` does not change the base key.
 - It calls the registry only once, and it does not show build errors in the dashboard like the normal build.
 

@@ -516,7 +516,7 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <h2 id="the-image">The image</h2>
 <h3 id="the-8-layers">The 8 layers</h3>
 <p>This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top.</p>
-<div class="table wide"><table><thead><tr><th class="num"></th><th>Layer</th><th>What is in it</th><th>Who shares it</th></tr></thead><tbody><tr><td class="num">1</td><td><strong>Base</strong></td><td>Ubuntu, Python, Node, pip, system tools</td><td>Groups with the same tool versions</td></tr><tr><td class="num">2</td><td><strong>Python core</strong></td><td>frappe's Python packages</td><td>Groups with the same tool versions</td></tr><tr><td class="num">3</td><td><strong>Public apps</strong></td><td>Code, built JS and CSS, and app info of each app</td><td>Groups with the same first apps</td></tr><tr><td class="num">4</td><td><strong>Group packages</strong></td><td>Extra system packages, such as <code>ffmpeg</code></td><td>Groups with the same list</td></tr><tr><td class="num">5</td><td><strong>Group Python</strong></td><td>Python packages that the other apps add</td><td>Groups with the same list</td></tr><tr><td class="num">6</td><td><strong>Custom apps</strong></td><td>Private and custom apps</td><td>Usually one group</td></tr><tr><td class="num">7</td><td><strong>Deltas</strong></td><td>Changes since the first image</td><td>Groups with the same change</td></tr><tr><td class="num">8</td><td><strong>Glue</strong></td><td><code>apps.txt</code> and the bench settings</td><td>Nobody</td></tr></tbody></table></div>
+<div class="table wide"><table><thead><tr><th class="num"></th><th>Layer</th><th>What is in it</th><th>Who shares it</th></tr></thead><tbody><tr><td class="num">1</td><td><strong>Base</strong></td><td>Ubuntu, Python, Node, pip, system tools</td><td>Groups with the same tool versions</td></tr><tr><td class="num">2</td><td><strong>Python core</strong></td><td>frappe's Python packages</td><td>Groups with the same tool versions</td></tr><tr><td class="num">3</td><td><strong>Public apps</strong></td><td>Code, built JS and CSS, and app info of each app</td><td>Groups with the same first apps</td></tr><tr><td class="num">4</td><td><strong>Group packages</strong></td><td>Extra system packages, such as <code>ffmpeg</code></td><td>Groups with the same list</td></tr><tr><td class="num">5</td><td><strong>Group Python</strong></td><td>Python packages that the other apps add</td><td>Groups with the same list</td></tr><tr><td class="num">6</td><td><strong>Custom apps</strong></td><td>Private and custom apps</td><td>Usually one group</td></tr><tr><td class="num">7</td><td><strong>Deltas</strong></td><td>Changes since the first image</td><td>Groups with the same change</td></tr><tr><td class="num">8</td><td><strong>Glue</strong></td><td><code>apps.txt</code>, the bench settings and the folders for container mounts</td><td>Nobody</td></tr></tbody></table></div>
 <p>App info is the small set of files that tells Python where the app is, and the compiled translations of the app. Environment variables are not a layer. They are in the image settings.</p>
 <h3 id="the-anchor">The anchor</h3>
 <p>Layers 1 to 3 are the <strong>anchor</strong>. These are the heavy layers: the base is about 750 MB and the Python core about 500 MB. A server stores them once for all its groups:</p>
@@ -596,7 +596,11 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <p>Variables are in the image settings, so a change needs no new layer except the glue.</p>
 <dl class="layers"><dt>Already there</dt><dd><span>All layers except the glue</span></dd><dt class="second">Downloaded</dt><dd class="added"><span>Glue</span><small>a few kB</small></dd></dl>
 <p>A few variables change a build, such as <code>PIP_ONLY_BINARY</code>. Then we also build group Python and the custom apps again. Shared parts never use the variables of a group.</p>
-<p>A token, such as <code>NPM_TOKEN</code>, is only a build secret. It never goes into a key or a layer.</p>
+<p>Some variables are secrets: a password or token that only the build needs. For example, a custom app can use <code>NPM_TOKEN</code> to download private npm packages. Such a variable gets a <strong>Build secret</strong> checkbox:</p>
+<ul>
+<li><strong>Checked:</strong> only the build gets the value. It is not in a key, a layer or the image settings, so the running bench does not have it.</li>
+<li><strong>Not checked:</strong> the variable works as today. This is the default.</li>
+</ul>
 <h3 id="python-node-or-pip-version">Python, Node or pip version</h3>
 <p>With another version, the group needs another base. So everything above it is new for the server. If another group on the server uses the same base, the server has it already.</p>
 <dl class="layers"><dt>Already there</dt><dd>Nothing</dd><dt class="second">Downloaded</dt><dd class="added"><span>Base</span><span>Python core</span><span>All apps</span><span>Group layers</span><span>Glue</span><small>full, once</small></dd></dl>
@@ -666,7 +670,7 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <h2 id="the-plan">The plan</h2>
 <h3 id="steps">Steps</h3>
 <ol>
-<li><strong>Keys, clean base, app order and part records.</strong> The first three change the keys of all parts, so we do them together. The records save the new keys.</li>
+<li><strong>Keys, clean base, app order and part records.</strong> The first three change the keys of all parts, so we do them together. The records save the new keys. The <strong>Build secret</strong> checkbox is also part of this step.</li>
 <li><strong>Anchors.</strong> Press saves the app order and the commits for each Frappe version.</li>
 <li><strong>Deltas and repair.</strong> The registry keeps a file list for each part.</li>
 <li><strong>Cleanup.</strong></li>
@@ -675,12 +679,12 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 </ol>
 <p>For the first groups, we also do a normal build and compare all files of the 2 images.</p>
 <h3 id="what-is-tested">What is tested</h3>
-<div class="table"><table><thead><tr><th>Piece</th><th>State</th></tr></thead><tbody><tr><td>Parts and keys, through Press to a server</td><td><span class="tag ok">Tested</span></td></tr><tr><td>One delta: 126,078 files, all the same as in a full build</td><td><span class="tag ok">Tested</span></td></tr><tr><td>Repair layer, with real frappe layers and 200,000 random updates</td><td><span class="tag ok">Tested</span></td></tr><tr><td>Many deltas on top of each other</td><td><span class="tag warn">Simulated</span></td></tr><tr><td>Anchors, final keys, app order, group packages, asset rules, part records, cleanup</td><td><span class="tag">Design</span></td></tr></tbody></table></div>
+<div class="table"><table><thead><tr><th>Piece</th><th>State</th></tr></thead><tbody><tr><td>Parts and keys, through Press to a server</td><td><span class="tag ok">Tested</span></td></tr><tr><td>One delta: 126,078 files, all the same as in a full build</td><td><span class="tag ok">Tested</span></td></tr><tr><td>Repair layer, with real frappe layers and 200,000 random updates</td><td><span class="tag ok">Tested</span></td></tr><tr><td>Many deltas on top of each other</td><td><span class="tag warn">Simulated</span></td></tr><tr><td>Anchors, final keys, app order, group packages, asset rules, build secrets, part records, cleanup</td><td><span class="tag">Design</span></td></tr></tbody></table></div>
 <details><summary>Problems in the prototype to fix first</summary><ul>
 <li>With the old &quot;delta builds&quot; option on, it can build the previous commit.</li>
 <li>It accepts file paths from an asset archive without a check, so an archive could write outside its app.</li>
 <li>Its asset key and its saved archive do not include the repository.</li>
-<li>It does not make the folders for container mounts.</li>
+<li>It does not make the folders for container mounts. The glue must make them.</li>
 <li>A change in <code>supervisord.conf</code> does not change the base key.</li>
 <li>It calls the registry only once, and it does not show build errors in the dashboard like the normal build.</li>
 </ul></details>
