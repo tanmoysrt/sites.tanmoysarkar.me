@@ -127,7 +127,7 @@ flowchart LR
   hrms --> ownB[Group B: own layers]:::ok
 ```
 
-Three rules keep it shared:
+There is one anchor for each Frappe version, Python version and CPU type (x86_64 or ARM). Three rules keep it shared:
 
 1. **Fixed commits.** Each Frappe version, also develop, has one fixed commit for each public app. Newer commits come as deltas. Every 3 months we make a new anchor. We call this a **refresh**.
 2. **One app order.** frappe is first. Then come the public apps, the most used first. But if hrms needs erpnext, erpnext always comes before hrms.
@@ -140,6 +140,18 @@ We tested rule 3 on Docker 20.10. The second group had another Node, pip and wkh
 </Compare>
 
 All files were the same in both orders, and the 4 apps started.
+
+<Details summary="What is different on ARM servers?">
+
+Only the compiled files. The steps, the keys and the deltas work in the same way, on an ARM build server.
+
+| Part | On ARM |
+| --- | --- |
+| System, Python core, tools, group packages, group Python | Built for ARM, because they have compiled programs |
+| App code, published JS and CSS | The same files. The registry stores them once |
+| JS packages | Built for ARM, because a few of them have compiled files |
+
+</Details>
 
 <Details summary="Why the most used app comes first">
 
@@ -720,13 +732,33 @@ Each update puts its delta on top of the last one. This is much cheaper than a n
 
 The largest single download was about 93 MB. Our target for an update is 100 MB. A larger update still works, and only takes longer. We measure the real size, with assets and Python packages, on the first groups.
 
+### Fresh deltas
+
+The old deltas stay in the image, also when a newer delta replaces their files. So the image grows with each update. When it grows too much, we replace all its deltas with **fresh deltas**. A fresh delta goes from the anchor directly to the newest version, so each app needs only one:
+
+<Walkthrough>
+<Cells size={7} />
+<Step cells="anchor own _ _ _ _ glue" title="First image">The anchor, the group's own layers and the glue.</Step>
+<Step cells="anchor own d1 d2 d3 d4 glue" range="2..5" title="After many updates">Each update adds a delta. Some files are now in the image 4 times.</Step>
+<Step cells="anchor own fresh _ _ _ glue" range="2..2" title="Fresh deltas">One delta has the newest files. The anchor stays, so the server keeps the big layers.</Step>
+</Walkthrough>
+
+We do this when the next image would pass one of these limits:
+
+| Limit | Why |
+| --- | --- |
+| **1.5 times its size** without deltas | The old files use disk space, and a new server must download them all |
+| **110 layers** | Docker 20.10 stops at 125 layers |
+
+An image with 4 apps is about 1.7 GB, so it can have about 850 MB of deltas. It starts with about 20 layers and reaches 110 after about 45 updates (estimate). At the speed in the chart, that is 15 weeks. The new anchor comes before that, so most small groups never need this step.
+
+Fresh deltas are also much smaller than a full new image. For frappe, erpnext and hrms, they were about 114 MB after 11 weeks, for the code only.
+
 ### New anchor every 3 months
 
-The new anchor has security updates, newer commits and the current app order. At its next deploy, a group gets an image on the new anchor, without the old deltas. This is one full download. A serious security fix starts a refresh at once.
+The new anchor has security updates, newer commits and the current app order. At its next deploy, a group gets an image on the new anchor, without the old deltas. This is one full download.
 
-### Fresh deltas for safety
-
-Docker 20.10 stops at 125 layers. When an image gets close to 110 layers, or its deltas pass 1 GB, we replace its old deltas with fresh ones from the anchor. The anchor stays.
+Two things start a refresh earlier: a serious security fix, or images that pass 1.5 times their size also with fresh deltas. The second one means that the anchor is too old.
 
 ### Registry cleanup
 
@@ -795,7 +827,7 @@ One request can delete up to 1,000 files. There are about 2,500 new app parts a 
 
 ## Build scheduler
 
-This is phase 2. The scheduler gives each build to one of our own build servers. We never build on app servers or customer servers. We plan 3 build servers with a 1 TB disk each.
+This is phase 2. The scheduler gives each build to one of our own build servers. We never build on app servers or customer servers. For x86_64, we plan 3 build servers with a 1 TB disk each. ARM has its own build servers.
 
 The registry already shares all finished parts. The scheduler does the rest: it uses the files that a server already has, it never gives a server too much work, and it keeps the queue fair.
 
@@ -832,7 +864,7 @@ We use [rendezvous hashing](https://en.wikipedia.org/wiki/Rendezvous_hashing). P
 - **A bigger server** gets a higher weight, so it is preferred for more apps.
 - **Several new apps in one build:** the app that is slowest to build decides.
 
-We use the app and not the bench group, because one app is often in a staging group and a production group. ARM servers have their own order and queue.
+We use the app and not the bench group, because one app is often in a staging group and a production group. ARM builds have their own order and queue.
 
 </Details>
 
@@ -941,7 +973,7 @@ The parts in the registry have their own cleanup: see [Registry cleanup](#regist
 
 ### Does it work?
 
-We replayed 4 days of real production builds (a weekend and 2 workdays, 19 to 22 December 2026) on 3 servers with 12 slots each. We do not know the real build time of a custom app, so we tried 3 and 5 minutes. Every build with a new part takes 2 slots, which is the worst case. The replay does not include waits for a part:
+We replayed 4 days of real x86_64 production builds (a weekend and 2 workdays, 19 to 22 December 2026) on 3 servers with 12 slots each. We do not know the real build time of a custom app, so we tried 3 and 5 minutes. Every build with a new part takes 2 slots, which is the worst case. The replay does not include waits for a part:
 
 | Case | Builds that waited | Longest wait | Earlier version of the app on the server |
 | --- | --- | --- | --- |
@@ -963,16 +995,15 @@ The new pipeline will be the default for most groups, also for existing ones. We
 
 These groups stay on the normal build for now:
 
-- **More than about 25 apps**, which is 1.9% of the groups. Their layers alone come close to the limit of Docker.
+- **More than about 25 apps**, which is 1.9% of the groups. They start with about 84 layers, so fresh deltas do not fit below our limit of 110.
 - **frappe v13 and older**, which is 2% of the groups, and groups with an old version of bench (5.2.1).
-- **ARM servers**, until they have their own anchors.
 
 A single build with "No cache" also uses the normal build, as today.
 
 ### Risks
 
-- **More disk on app servers.** After 11 weeks, the deltas of one group can be about 655 MB (estimate).
-- **Many layers.** An image with 4 apps starts with about 20 layers, and 11 weeks of updates give about 84 (estimate). We stop at 110. So a group with many apps or many updates can need fresh deltas before the refresh.
+- **More disk on app servers.** After 11 weeks, the deltas of one group can be about 655 MB (estimate). The limit of 1.5 times the image size stops the growth.
+- **Many apps.** Each app adds 3 layers, so a group with 15 to 25 apps needs [fresh deltas](#fresh-deltas) more often. Its updates are then larger.
 - **A deleted secret stays in an old layer.** The customer must run a clean build and change the secret.
 
 <Details summary="Smaller risks">
@@ -991,12 +1022,11 @@ A single build with "No cache" also uses the normal build, as today.
 1. **Remove the "delta builds" option.** The new deltas replace it, and very few groups use it.
 2. **Keys, layer order and file records.** They change every part, so we do them together. The agent also uploads the files itself. The early check of the Python packages and the opt-out setting are part of this step.
 3. **Environment variables and build arguments.** First, the agent on all servers gives the variables to the container. Then the apps that need a value in the build get their build arguments. Only then does the build stop reading the variables.
-4. **Anchors.** Press saves the app order and the commits for each Frappe version and Python version.
-5. **Deltas and repair.** The registry keeps a file list for each part. Both must also handle a layer that deletes a whole folder.
+4. **Anchors.** Press saves the app order and the commits for each Frappe version, Python version and CPU type. So ARM servers are included from here.
+5. **Deltas and repair.** The registry keeps a file list for each part. Both must also handle a layer that deletes a whole folder. The 2 limits for fresh deltas are part of this step.
 6. **Registry cleanup.** For 2 weeks, it only reports what it would delete. Then it deletes.
 7. **Assets.** The flag on the App Source, and our own build for all other apps.
-8. **ARM servers.**
-9. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
+8. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
 
 For the first groups, we also do a normal build and compare all files of the 2 images. Then the new pipeline becomes the default.
 
@@ -1027,6 +1057,6 @@ The parts, the deltas and the file deletes are tested. The scheduler is simulate
 | The Dockerfile and assembler example on this page, on Docker 20.10 | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
 | Preferred server, slots and queue, with real production builds | <Tag warn>Simulated</Tag> |
-| Anchors, final keys, app order, group packages, asset rules, the build argument setting, file records in the Press database, the cleanup on the production storage, the cleanup of build servers, and the other scheduler rules | <Tag>Design</Tag> |
+| ARM builds, anchors, fresh deltas, final keys, app order, group packages, asset rules, the build argument setting, file records in the Press database, the cleanup on the production storage, the cleanup of build servers, and the other scheduler rules | <Tag>Design</Tag> |
 
 </Details>
