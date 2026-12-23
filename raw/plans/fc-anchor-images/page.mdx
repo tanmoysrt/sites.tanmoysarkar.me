@@ -88,10 +88,6 @@ A stack that never restarts downloads the least, but it fills the disk with old 
 
 A server that missed 3 updates downloads the 3 small layers. If there was a restart, it downloads the one fresh delta. It never needs the full layer of a commit, because the anchor and the deltas give the same files.
 
-### Translations make the deltas large
-
-After 13 releases, the erpnext delta from the anchor is 31.4 MB. Of this, 26.8 MB is `.po` translation files. A running site reads the compiled `.mo` files. Only `bench build` and the translation commands read `.po`.[^2] If we leave `.po` out of the image, the delta is 4.6 MB. This has no test yet.
-
 ## When to make a fresh delta
 
 Before each update, compare 2 sizes. The **stack** is all deltas on the last image plus the new one. The **fresh delta** is one delta made directly from the anchor. When the stack is more than 1.5 times the fresh delta, drop the stack and use the fresh delta.
@@ -112,6 +108,36 @@ There are 2 more rules:
 
 - **Too many layers:** make a fresh delta before the image reaches 125 layers, whatever its size.
 - **Fresh delta close to the full size:** build a full image. It becomes the new anchor.
+
+## Share layers between groups
+
+The registry stores an equal part once for all groups. An app server also shares layers, but only from the bottom up to the first difference. So groups must have the same layers in the same order.
+
+**One anchor set for each Frappe version.** It has one fixed commit for each app. A group takes the anchor parts of its own apps and adds deltas for its own commits. The layers of one app stay together:
+
+`base > py-core > frappe > erpnext > other apps > Python extras > deltas > glue`
+
+### The order of the apps
+
+1. frappe is always first.
+2. Public apps come next, the most used first. Popularity is the number of bench groups that use the app.
+3. Custom and private apps are last, in alphabetical order. Usually only one group uses them, so their layers are not shared.
+
+A required app always comes before the app that needs it, from `required_apps` in `hooks.py`. For example, erpnext is before hrms. When 2 public apps have the same popularity, use alphabetical order.
+
+Popularity matters because one less common app near the bottom stops the sharing of everything above it. This example assumes that erpnext and hrms are used more than crm:
+
+| | Alphabetical | By popularity |
+| --- | --- | --- |
+| Group A | frappe, erpnext, hrms | frappe, erpnext, hrms |
+| Group B | frappe, crm, erpnext, hrms | frappe, erpnext, hrms, crm |
+| Shared on a server | Up to frappe | Up to hrms |
+
+These rules keep the order safe:
+
+- **Freeze the order in each anchor set.** Popularity changes over time. A new order starts only with a new anchor. An app that a group adds later goes on top.
+- **Sort only the layers.** `apps.txt` keeps the order that the user chose, so the bench works the same.
+- **Python versions:** some apps, such as builder, change the version of a package that frappe uses. Such a group keeps the shared `py-core` and adds a Python delta.
 
 ## How a build makes it
 
@@ -142,14 +168,17 @@ The current parts build already does most of this. These pieces are new:
 | Where | Change |
 | --- | --- |
 | Deploy Candidate Build | `image_parts`: the layers of the image in order, and the part version that each app and package layer now has |
-| Release Group | `image_anchor`: a link to the build that is the anchor |
-| Agent, plan step | Compare each part tag with the last image, apply the 1.5 rule once for the whole stack, and name the deltas |
+| Press, new list | The anchor set of each Frappe version: the app order and one commit for each app |
+| Release Group | `image_anchor`: a link to the anchor that its last image uses |
+| Agent, plan step | Put the layers in the app order. Compare each part tag with the last image, apply the 1.5 rule once for the whole stack, and name the deltas |
 | Agent, build step | Write the delta from the 2 file lists, with one function for all parts. Keep the file lists on the build server |
 | Agent, assemble step | Nothing. It already takes a list of parts |
 
-Start with one anchor for each group. Later, groups with the same base and apps can link to the same anchor build. A server then downloads and stores those layers once.
+Today the build puts all JS layers before all source layers, and one app list sets both the layer order and `apps.txt`. The new order changes all part tags once, so make this change before the rollout.
 
-## Why cleanup is safe
+## Cleanup
+
+### Why it is safe
 
 **Each image lists all its own layers.** An image on anchor A does not need the tag of A. It needs the layers, and its own list keeps them alive. So we can delete an old anchor and never break an image that uses its layers.
 
@@ -177,7 +206,7 @@ I measured these sizes with a real anchor and its delta image in a test registry
 | Run a container of the delta image, then `docker system prune -af` | The anchor's tag is gone. The container still works |
 | Remove the container, then prune again | 4.7 GB freed |
 
-## Cleanup in each place
+### What runs in each place
 
 Two jobs are missing today: one for old parts, and a scheduled sweep in the registry.
 
@@ -215,7 +244,7 @@ An anchor can probably stay for months. After 11 weeks, the fresh delta of frapp
 
 A long life costs little disk, because all benches on the anchor share its layers. The waste is the old copies of changed files inside the anchor.
 
-This example follows anchor A until its data is gone:
+<Details summary="Example: the life of anchor A">
 
 <Timeline>
   <Event time="1" title="A is built" tone="info">A full image. The group links to it as its anchor.</Event>
@@ -225,6 +254,8 @@ This example follows anchor A until its data is gone:
   <Event time="5" title="The registry drops A, 14 days after its last build">The daily jobs delete the old images and part tags. The next sweep frees the data.</Event>
 </Timeline>
 
+</Details>
+
 ## Limits and open questions
 
 - **First pull:** a server without the anchor downloads the anchor and the stack.
@@ -233,14 +264,13 @@ This example follows anchor A until its data is gone:
 - **Python deltas can be larger:** I resolved both versions on the same day. In production, `uv` can also pick up new versions of other packages. The fix is to give `uv` the last package list. It has no test yet.
 - **Early pull:** the 6-hour cleanup removes an anchor that no container uses. To pull anchors before a deploy, the cleanup must skip them by a label.
 
-One delta on an anchor and the cleanup of its layers are tested with a test tool. Stacks and the 1.5 rule are only simulated. The Press fields, the agent changes and the new jobs are not built yet.
+One delta on an anchor and the cleanup of its layers are tested with a test tool. Stacks and the 1.5 rule are only simulated. The app order and shared anchors have no test. The Press fields, the agent changes and the new jobs are not built yet.
 
 These questions are open:
 
 - Is 1.5 the correct limit? A higher value gives fewer restarts, but uses more disk and makes the first pull larger.
 - How close to the full size must a fresh delta be before we build a new anchor?
-- Which groups can share one anchor? Count the groups with the same base and the same first apps.
+- What is the real popularity order? Count the bench groups that use each app.
 - When can the registry stop pushes for a sweep? The infrastructure team decides.
 
 [^1]: [moby v20.10.24, layer/layer_store.go line 29](https://github.com/moby/moby/blob/v20.10.24/layer/layer_store.go#L29): `maxLayerDepth = 125`.
-[^2]: [frappe v16.68.0, frappe/gettext/translate.py](https://github.com/frappe/frappe/blob/v16.68.0/frappe/gettext/translate.py): `get_translations_from_mo` and `compile_translations`.
