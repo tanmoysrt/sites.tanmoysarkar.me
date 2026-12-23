@@ -18,9 +18,9 @@ An image is a pile of **layers**, and each layer holds files. A server downloads
 
 <Walkthrough>
 <Cells size={6} />
-<Step cells="base python frappe apps glue _" title="The server has this image">The bottom layer is on the left. Glue is our name for a very small top layer with the bench settings.</Step>
-<Step cells="base python NEW apps glue _" range="2..4" title="Today: replace the frappe layer">One new frappe commit. The server also downloads the apps above it again, and they did not change.</Step>
-<Step cells="base python frappe apps delta glue" range="4..5" title="New: put the change on top">The old layers stay. The server downloads a small layer with the changed files, and the glue.</Step>
+<Step cells="system python frappe apps glue _" title="The server has this image">The bottom layer is on the left. Glue is our name for a very small top layer with the bench settings.</Step>
+<Step cells="system python NEW apps glue _" range="2..4" title="Today: replace the frappe layer">One new frappe commit. The server also downloads the apps above it again, and they did not change.</Step>
+<Step cells="system python frappe apps delta glue" range="4..5" title="New: put the change on top">The old layers stay. The server downloads a small layer with the changed files, and the glue.</Step>
 </Walkthrough>
 
 ## The solution
@@ -50,30 +50,31 @@ The build time does not include the code download and the checks. A full build i
 
 ## The image
 
-### The 8 layers
+### The 9 layers
 
 This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top. A row can be more than one layer: each app has its own.
 
 | | Layer | What is in it | Who shares it on a server |
 | --- | --- | --- | --- |
-| 1 | **Base** | Ubuntu, Python, Node, pip, system tools | Groups with the same tool versions |
-| 2 | **Python core** | frappe's Python packages | Groups with the same tool versions |
+| 1 | **System** | Ubuntu, system packages, Python | Groups with the same Python version |
+| 2 | **Python core** | frappe's Python packages | Groups with the same Python version |
 | 3 | **Public apps** | Code, built JS and CSS, and app info of each app | Groups with the same first apps |
-| 4 | **Group packages** | Extra system packages, such as `ffmpeg` | Groups with the same list |
-| 5 | **Group Python** | Python packages that the other apps add | Groups with the same list |
-| 6 | **Custom apps** | Private and custom apps | Usually one group |
-| 7 | **Deltas** | Changes since the first image | Groups with the same change |
-| 8 | **Glue** | `apps.txt`, the bench settings and the folders for container mounts | Nobody |
+| 4 | **Tools** | Node, Yarn, pip, bench, wkhtmltopdf | Groups with the same tool versions |
+| 5 | **Group packages** | Extra system packages, such as `ffmpeg` | Groups with the same list |
+| 6 | **Group Python** | Python packages that the other apps add | Groups with the same list |
+| 7 | **Custom apps** | Private and custom apps | Usually one group |
+| 8 | **Deltas** | Changed files of layers 2 to 7, and a repair layer if needed | Groups with the same change |
+| 9 | **Glue** | Small config files, such as `apps.txt` and `supervisord.conf`, and the folders for container mounts | Nobody |
 
 App info tells Python where the app is, and has the compiled translations. Environment variables are not a layer. They are in the image settings.
 
 ### The anchor
 
-Layers 1 to 3 are the **anchor**. These are the heavy layers: the base is about 750 MB and the Python core about 500 MB. A server stores them once for all its groups:
+Layers 1 to 3 are the **anchor**. These are the heavy layers: the system is about 635 MB and the Python core about 500 MB. A server stores them once for all its groups:
 
 ```mermaid caption="Two groups on one server. The blue parts are stored and downloaded once."
 flowchart LR
-  base[Base]:::info --> python[Python core]:::info
+  system[System]:::info --> python[Python core]:::info
   python --> frappe[frappe]:::info
   frappe --> erpnext[erpnext]:::info
   erpnext --> ownA[Group A: own layers]:::ok
@@ -85,7 +86,15 @@ Three rules keep it shared:
 
 1. **Fixed commits.** Each Frappe version, also develop, has one fixed commit for each public app. Newer commits come as deltas. Every 3 months we make a new anchor. We call this a **refresh**.
 2. **One app order.** frappe is first. Then come the public apps, the most used first. But if hrms needs erpnext, erpnext always comes before hrms.
-3. **No group settings.** Everything that belongs to one group goes above the public apps.
+3. **No group settings.** Everything that a group can choose goes above the public apps, also Node and pip. Only the Python version is below them.
+
+We tested rule 3 on Docker 20.10. The second group had another Node, pip and wkhtmltopdf version:
+
+<Compare>
+  <Change label="Download for the second group, tools below and above the apps" before={1007.7} after={162.9} unit="MB" />
+</Compare>
+
+All files were the same in both orders, and the 4 apps started.
 
 <Details summary="Why the most used app comes first">
 
@@ -110,7 +119,7 @@ This covers the enabled groups with an active bench, on 23 December 2026. A set 
 | Different sets of tool versions | 25 | 302 |
 | Different Python versions, each with its own Python core | 2 | 5 |
 | Groups on the most used set | 67% | 47% |
-| Groups on the 5 most used sets | 99% | 61% |
+| Groups on the most used Python version | 99.9% | 92% |
 | Groups that start with frappe, erpnext, hrms | 52% | 63% |
 
 Of all groups, 0.5% have extra system packages, 1.3% have environment variables, 1.9% have more than 25 apps, and 76% have a custom app or a fork.
@@ -142,33 +151,36 @@ Our key exists **before** the build and answers "must we build this?". Docker ma
 
 ### What each part depends on
 
-Some parts need the base, and some do not. The base is the **system** (Ubuntu, system packages and Python) plus the **tools** (Node, pip, bench and others).
+Most app parts need nothing from the layers below them:
 
-```mermaid caption="An arrow means: a change here gives the next part a new key. The app parts do not follow the base."
+```mermaid caption="An arrow means: a change here gives the next part a new key."
 flowchart TB
-  system[System]:::info --> base[Base]:::info
-  system --> core[Python core]:::info
-  base --> packages[Group packages]
+  system[System]:::info --> core[Python core]:::info
+  system --> tools[Tools]
+  tools --> packages[Group packages]
   packages --> python[Group Python]
   core --> python
   commit[App commit]:::ok --> app[App parts]:::ok
 ```
 
-In the same order as the layers:
+From bottom to top. Custom apps have the same app parts as public apps:
 
-| Part | Needs from the base | Also gets a new key when this changes |
+| Part | Is built on | Also gets a new key when this changes |
 | --- | --- | --- |
-| Base | The system | Tool versions, copied files |
+| System | Ubuntu | Python version, system packages, Chromium version, refresh date |
 | Python core | The system | frappe's package list |
 | App: code | **Nothing** | Branch, commit |
 | App: JS packages | **Nothing** | `yarn.lock`, the dependencies in `package.json` |
 | App: published JS and CSS | **Nothing** | Repository, branch, commit |
 | App: JS and CSS that we build | Node major version | Commit, frappe's frontend files, build variables of a custom app |
-| App: info | Python version | Package files, README, licence, translations, frappe's Babel version |
-| Group packages | All of it | Package list, install scripts, code server |
-| Group Python | The system, with the group packages | Python core key, extra package list, build variables |
+| App: info | The system | Package files, README, licence, translations, frappe's Babel version |
+| Tools | The system | Versions of Node, nvm, Yarn, pip, bench and wkhtmltopdf |
+| Group packages | The tools | Package list, install scripts |
+| Group Python | The system, or the group packages if there are any | Python core key, extra package list, build variables |
 
-So a new Node version does not build the Python core, the app code or the JS packages again. The system also has a refresh date, for security updates. Glue has no key, because we make it for each image.
+So a new Node version does not build the Python core, the app code or the JS packages again. Glue is always the last layer. It has no key, because we make it for each image. That is why `supervisord.conf` is there: a change to it is a few kB.
+
+The key also has the versions of the tools that make the part, such as `uv`, Yarn and the Python build tools. These versions are fixed, so every build server makes the same part.
 
 <Details summary="How do we know that these inputs are enough?">
 
@@ -177,11 +189,11 @@ We built the same parts in different ways and compared all files:
 | Part | What we changed | Result |
 | --- | --- | --- |
 | JS packages of frappe v15 | Node 18, 20, 22 and 24 | The same 20,990 files |
-| Python core | A base without Node, pip and bench | The same 40,079 files, except 2 packages that we compile |
-| App info of frappe | A base without Node, pip and bench | The same 9 files |
+| Python core | Without Node, pip and bench | The same 40,079 files, except 2 packages that we compile |
+| App info of frappe | Without Node, pip and bench | The same 9 files |
 | JS and CSS of crm | Node 24.12 and 24.24 | The same 588 files, except some debug maps |
 
-- **The 2 compiled packages**, `mysqlclient` and `pycups`, also differ between 2 builds on the same base. They use system libraries, so the Python core needs the system.
+- **The 2 compiled packages**, `mysqlclient` and `pycups`, also differ between 2 builds on the same system. They use system libraries, so the Python core needs the system.
 - **`.yarn-integrity`** is the only JS file that differs. It is only a note from Yarn, so we delete it.
 - **frappe's frontend files** are all files except Python, translations, docs and tests. A short list of folders is not safe: crm uses `frappe/ui`, and that folder uses `frappe/geo/country_info.json`.
 
@@ -189,7 +201,9 @@ We built the same parts in different ways and compared all files:
 
 <Details summary="Why do all build servers need the same package list?">
 
-Two servers can pick different package versions on different days. Then the keys differ and nothing is shared. So we store the exact list, with the hash of each package file, in the registry. A list belongs to one set of package files, Python version and package index. A new list starts from the last one.
+Two servers can pick different package versions on different days. Then the keys differ and nothing is shared. So we store the exact list, with the hash of each package file, in the registry. A list belongs to one set of package files, Python version and package index.
+
+A new list starts from the last one. The list of a group starts from frappe's list, so it keeps frappe's versions when it can.
 
 </Details>
 
@@ -233,9 +247,9 @@ The result is a part in the registry, so other groups use it again. The asset st
 
 A fork has the same commits as the original app, but it can publish different JS and CSS. So we have 4 rules:
 
-1. **The repository and the branch are in the key**, so a fork gets its own part.
+1. **The repository and the branch are in the key** and in the name of the saved archive, so a fork gets its own part.
 2. **We download only from trusted repositories.** A flag on the App Source says which ones.
-3. **We check each path in the archive.** If a file points outside its app folder, the build stops.
+3. **We check each entry in the archive.** If a file or a link points outside its app folder, or an entry would delete a file, the build stops.
 4. **We build the assets of a custom app alone**, with only frappe, so that it cannot change another app.
 
 </Details>
@@ -259,7 +273,7 @@ The **repair layer** has only the hidden files, and we add it only when the chec
 
 This is the most common case. A new frappe release is also just a new commit. We build the code and the assets of that app, and one delta.
 
-<Layers kept={["Base", "Python core", "All apps", "Older deltas"]} added={["App delta", "Glue"]} size="frappe 2 to 3 MB, erpnext 5 to 56 MB" />
+<Layers kept={["System", "Python core", "All apps", "Tools", "Older deltas"]} added={["App delta", "Glue"]} size="frappe 2 to 3 MB, erpnext 5 to 56 MB" />
 
 The sizes are for the code of one release. Assets add a little more. A commit that nobody deploys builds nothing.
 
@@ -276,7 +290,7 @@ This works like a new commit. We compare the old and the new code, and add one d
 
 The new app goes on top, with its Python packages. If another group already uses the same commit, we do not build the app again.
 
-<Layers kept={["Base", "Python core", "Other apps", "Older deltas"]} added={["The new app", "Group Python delta", "Glue"]} size="the size of the app" />
+<Layers kept={["System", "Python core", "Other apps", "Tools", "Older deltas"]} added={["The new app", "Group Python delta", "Glue"]} size="the size of the app" />
 
 At the next refresh, the app moves to its normal place in the order.
 
@@ -284,7 +298,7 @@ At the next refresh, the app moves to its normal place in the order.
 
 We add a delta that hides the files of the app. We also build group Python again, without the packages that only this app needed. The old layers use disk space until the next refresh.
 
-<Layers kept={["Base", "Python core", "All apps", "Group Python", "Older deltas"]} added={["Delta that hides the app", "Group Python delta", "Glue"]} size="very small" />
+<Layers kept={["System", "Python core", "All apps", "Tools", "Group Python", "Older deltas"]} added={["Delta that hides the app", "Group Python delta", "Glue"]} size="very small" />
 
 ## Packages and settings
 
@@ -292,13 +306,13 @@ We add a delta that hides the files of the app. We also build group Python again
 
 frappe adds, updates or removes a package. We build the Python core again, and a delta with the changed packages. Group Python sits on top of the core, so we build it again too. If its result is the same, it needs no delta.
 
-<Layers kept={["Base", "Python core", "All apps", "Group Python", "Older deltas"]} added={["Python core delta", "Group Python delta, if changed", "Glue"]} size="only the changed packages" />
+<Layers kept={["System", "Python core", "All apps", "Tools", "Group Python", "Older deltas"]} added={["Python core delta", "Group Python delta, if changed", "Glue"]} size="only the changed packages" />
 
 ### Python packages of apps
 
 Another app adds, updates or removes a package. Only group Python changes. The Python core stays the same for all groups.
 
-<Layers kept={["Base", "Python core", "All apps", "Group Python", "Older deltas"]} added={["Group Python delta", "Glue"]} size="only the changed packages" />
+<Layers kept={["System", "Python core", "All apps", "Tools", "Group Python", "Older deltas"]} added={["Group Python delta", "Glue"]} size="only the changed packages" />
 
 ### Apps that need other versions
 
@@ -306,9 +320,9 @@ Another app adds, updates or removes a package. Only group Python changes. The P
 
 ### New system package
 
-A group adds a package, such as `ffmpeg`. We build the group packages again, and a delta with the new files. Group Python can use system packages, so we build it again too. If its result is the same, it needs no delta.
+A group or one of its apps adds a package, such as `ffmpeg`. We build the group packages again, and a delta with the new files. Group Python can use system packages, so we build it again too. If its result is the same, it needs no delta.
 
-<Layers kept={["Base", "Python core", "All apps", "Group packages", "Group Python", "Older deltas"]} added={["Group packages delta", "Group Python delta, if changed", "Glue"]} size="the size of the package" />
+<Layers kept={["System", "Python core", "All apps", "Tools", "Group packages", "Group Python", "Older deltas"]} added={["Group packages delta", "Group Python delta, if changed", "Glue"]} size="the size of the package" />
 
 ### Environment variables
 
@@ -327,18 +341,19 @@ Some variables are secrets: a password or token that only the build needs. For e
 
 </Details>
 
-### Python, Node or pip version
+### Node, pip or other tool version
 
-With another version, the group needs another base. We build only what depends on it:
+We build the tools again, and a delta with the new files. If the group has system packages, they are built on the tools, so we build those and group Python again too. If the result is the same, it needs no delta. Without system packages, group Python is built on the system and does not change. A new Node major version also builds the JS and CSS of apps that do not publish them.
 
-- **Node or pip:** the base, and the group packages and group Python if the group has system packages. A new Node major version also builds the JS and CSS of apps that do not publish them.
-- **Python:** the base, the Python packages and the app info.
+<Layers kept={["System", "Python core", "All apps", "Tools", "Group layers", "Older deltas"]} added={["Tools delta", "Glue"]} size="at most about 150 MB" />
 
-The download is larger, because every layer above the base is new for the server. If another group on the server uses the same base, the server has it already.
+### Python version
 
-<Layers kept={[]} added={["Base", "Python core", "All apps", "Group layers", "Glue"]} size="full, once" />
+The user chooses the Python version of the bench group. No app can change it. A new Python version needs another system, Python core and app info, so the group moves to the anchor of that version. The app code, the JS and the CSS are not built again.
 
-The pipeline uses the versions that the bench group has, and never changes them. We make a base only when a group needs it. On v16, 5 bases cover 99% of the groups. If there are too many different versions, we can change the versions of old groups once by hand.
+<Layers kept={[]} added={["System", "Python core", "All apps", "Tools", "Group layers", "Glue"]} size="full, once" />
+
+If another group on the server uses the same anchor, the server has it already. The pipeline never changes the versions that the bench group has.
 
 ## Groups and servers
 
@@ -346,7 +361,7 @@ The pipeline uses the versions that the bench group has, and never changes them.
 
 The server often has the anchor, because another group uses it. Then the server downloads one delta for each app that changed after the anchor, and the group's own layers.
 
-<Layers kept={["Base", "Python core", "Public apps"]} added={["Deltas since the anchor", "Own layers", "Glue"]} />
+<Layers kept={["System", "Python core", "Public apps"]} added={["Tools, if new here", "Deltas since the anchor", "Own layers", "Glue"]} />
 
 With frappe, erpnext and hrms, the deltas were about 114 MB, 11 weeks after the anchor. This counts only the code.
 
@@ -364,7 +379,7 @@ It downloads the deltas that it does not have. We build nothing.
 
 ### Failed build or deploy
 
-- **The build fails:** nothing changes on the servers. The next build continues from the last **deployed** image, and uses the finished parts again.
+- **The build fails:** nothing changes on the servers. The dashboard shows the failed step and its error, as today. The next build continues from the last **deployed** image, and uses the finished parts again.
 - **The deploy fails on some servers:** the servers now have different images. Each build saves which image it continues from. The other servers still get a correct bench, but they download more.
 
 ### After a patch or normal build
@@ -377,7 +392,7 @@ An image from a patch, an in-place update or the normal build has no record of i
 
 - **A build server is lost:** nothing is lost. The parts and their file lists are in the registry.
 - **Two build servers make the same part:** we keep the first one. Each image saves the exact hash of its parts.
-- **The registry is down:** the build tries again, then stops with a clear message. Running benches continue.
+- **The registry does not answer:** each call tries again a few times. Then the build stops with a clear message. Running benches continue.
 
 ## Over time
 
@@ -390,7 +405,7 @@ Each update puts its delta on top of the last one. This is much cheaper than a n
   values={[3056, 655]} highlight="On top of each other"
   caption="Estimate from the measured size of the changed code in frappe, erpnext and hrms v16. Assets and Python packages are not included." />
 
-The largest single download was about 93 MB. Our limit for an update is 100 MB, so we must check the real size with assets and Python packages.
+The largest single download was about 93 MB. Our target for an update is 100 MB. A larger update still works, and only takes longer. We measure the real size, with assets and Python packages, on the first groups.
 
 ### New anchor every 3 months
 
@@ -438,13 +453,14 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 
 ### Steps
 
-1. **Keys, clean base, app order and part records.** The keys and the base change every part, so we do them together. The **Build secret** checkbox is also part of this step.
-2. **Anchors.** Press saves the app order and the commits for each Frappe version.
-3. **Deltas and repair.** The registry keeps a file list for each part.
-4. **Cleanup.**
-5. **Assets.** The flag on the App Source, and our own build for all other apps.
-6. **ARM servers.**
-7. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
+1. **Remove the "delta builds" option.** The new deltas replace it, and very few groups use it.
+2. **Keys, layer order and part records.** They change every part, so we do them together. The **Build secret** checkbox is also part of this step.
+3. **Anchors.** Press saves the app order and the commits for each Frappe version and Python version.
+4. **Deltas and repair.** The registry keeps a file list for each part.
+5. **Cleanup.**
+6. **Assets.** The flag on the App Source, and our own build for all other apps.
+7. **ARM servers.**
+8. **Remove the asset store.** The normal build still uses it, so we do this when most groups are on the new pipeline.
 
 For the first groups, we also do a normal build and compare all files of the 2 images.
 
@@ -456,20 +472,26 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 | One delta: 126,078 files, all the same as in a full build | <Tag ok>Tested</Tag> |
 | Repair layer, with real frappe layers and 200,000 random updates | <Tag ok>Tested</Tag> |
 | What each part depends on | <Tag ok>Tested</Tag> |
+| Tools above the public apps, on Docker 20.10 | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
 | Anchors, final keys, app order, group packages, asset rules, build secrets, part records, cleanup | <Tag>Design</Tag> |
 
-<Details summary="Problems in the prototype to fix first">
+<Details summary="What we decided about the problems in the prototype">
 
-- With the old "delta builds" option on, it can build the previous commit.
-- It accepts file paths from an asset archive without a check, so an archive could write outside its app.
-- Every key includes the full base, so a new Node version builds all parts again.
-- Other apps of the group can change its Python core.
-- It reads the app code from the disk of the build server. It must read it from the commit.
-- Yarn and the Python build tools have no fixed version.
-- Its asset key and its saved archive do not include the repository and the branch.
-- It does not make the folders for container mounts. The glue must make them.
-- A change in `supervisord.conf` does not change the base key.
-- It calls the registry only once, and it does not show build errors in the dashboard like the normal build.
+The first prototype had these problems. The design now has an answer for each one. The code comes in the steps above.
+
+| Problem | Decision |
+| --- | --- |
+| The old "delta builds" option can build the previous commit | Remove the option, step 1 |
+| A new Node version builds all parts again | Each key has only its own inputs, and the tools are above the apps |
+| Another app can change the package list of the Python core | The core has frappe's own list. Other versions go in group Python |
+| App code comes from the disk of the build server | Read it from the commit |
+| Yarn and the Python build tools have no fixed version | Fix them, and put the versions in the key |
+| The assets of a fork can have the same key | Repository and branch are in the key and in the archive name |
+| An archive could write outside its app | Check each entry, and stop the build |
+| No folders for container mounts | The glue makes them |
+| A change in `supervisord.conf` is missed | The file is in the glue |
+| One registry error stops the build | Try the call again |
+| Build errors do not show in the dashboard | Show the failed step and its error, as today |
 
 </Details>
