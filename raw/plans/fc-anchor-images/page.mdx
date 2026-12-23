@@ -2,7 +2,7 @@
 title: Anchor images, and how we clean them up
 lead: Keep an old image as the base and add only the changed files. An 854 MB weekly update becomes 20.5 MB.
 kind: Plan
-date: 2026-12-22
+date: 2026-12-23
 status: draft
 links:
   - label: Build report
@@ -45,23 +45,73 @@ The full update is 854 MB, because Docker also downloads the layers above py-cor
 
 These are 2 real releases: frappe v16.63.2 to v16.64.0, and erpnext v16.61.0 to v16.62.0. In another weekly update, I compared the delta image with the full image. All 126,078 paths under `/home/frappe` were the same.
 
-## Week after week
+## One rule for every layer
 
-Each new image starts from the anchor, not from the image of the week before. So the layers do not pile up, and a server that missed a week still needs only the newest deltas.
+Python, JS, source, assets, editable and locale layers all follow the same rule. No layer type needs its own logic.
 
-```mermaid caption="Weeks 2 and 3 use anchor A. Then the deltas are too large, so week 4 is a new full image, anchor B."
-flowchart TB
-  a[Week 1: anchor A]:::info --> w2[Week 2: A + deltas]
-  a --> w3[Week 3: A + deltas]
-  w3 -.->|deltas too large| b[Week 4: anchor B]:::ok
-  b --> w5[Week 5: B + deltas]
-```
+| Part in the new build | Action |
+| --- | --- |
+| Same tag as in the last image | Keep the layer. No work and no download |
+| Different tag | Add a delta on top. Never replace a layer in place |
+| New app | Add the full part on top. There is no old part to compare with |
+| Glue | Replace it. It is small and always the top layer |
+| Base (system packages, Python, Node), or an app is removed | Build a new anchor |
 
-The deltas grow as the apps move away from the anchor. The next build is a full one, and it becomes the new anchor, when one of these is true:
+### A frappe commit
 
-- The deltas pass 25% of the size of the anchor parts. This limit is a proposal and has no test yet.
-- The base changes, such as a new Python or Node version.
-- An app is removed from the group.
+A commit with no dependency change keeps the tags of the Python and JS layers. Only the source, the assets and some small layers change. The source still needs the anchor, because the layers of all other apps are above it.
+
+| What we do with `src-frappe` | Download |
+| --- | ---: |
+| Replace it in place | About 290 MB, even for a one-line fix (estimate) |
+| Keep the anchor, add the full part on top | 77 MB |
+| Keep the anchor, add a delta | 3.4 MB for one weekly release |
+
+The last 2 rows do not include the assets. Their delta was 12.2 MB for the same release.
+
+### A dependency change
+
+The Python tag is a hash of the resolved package list, so a delta is made only when that list changes. This is common: 14 of 25 frappe releases from October to December changed `pyproject.toml`, and 6 changed `yarn.lock`.
+
+## Stack on the last image
+
+A delta made from the anchor has every change since the anchor. So each update downloads the old changes again. For example, erpnext v16.52.1 changed 0.07 MB, but its delta from the anchor is 24.3 MB.
+
+So we make the delta from the **last image** and add it on top. A server on the last image downloads only the new changes. We start again from the anchor when the stack gets too large.
+
+<Chart type="hbar" unit="MB" title="Total download for 32 updates"
+  labels={["Always from the anchor", "Full source of each changed app", "Stack, with restarts", "Stack, never restart"]}
+  values={[1498, 1404, 485, 321]} highlight="Stack, with restarts"
+  caption="frappe, erpnext and hrms v16 releases, 6 October to 22 December. Gzip size of the changed source files, without .git, assets and packages. The totals are a simulation from measured sizes." />
+
+A stack that never restarts downloads the least, but it fills the disk with old copies of the same files and reaches Docker's layer limit.
+
+A server that missed 3 updates downloads the 3 small layers. If there was a restart, it downloads the one fresh delta. It never needs the full layer of a commit, because the anchor and the deltas give the same files.
+
+### Translations make the deltas large
+
+After 13 releases, the erpnext delta from the anchor is 31.4 MB. Of this, 26.8 MB is `.po` translation files. A running site reads the compiled `.mo` files. Only `bench build` and the translation commands read `.po`.[^2] If we leave `.po` out of the image, the delta is 4.6 MB. This has no test yet.
+
+## When to make a fresh delta
+
+Before each update, compare 2 sizes. The **stack** is all deltas on the last image plus the new one. The **fresh delta** is one delta made directly from the anchor. When the stack is more than 1.5 times the fresh delta, drop the stack and use the fresh delta.
+
+This rebuilds only the delta. The anchor stays, and the server keeps its layers.
+
+<Walkthrough>
+<Cells size={6} />
+<Step cells="anchor d1 d2 glue _ _" title="11 October: add" value="0.02 MB">The stack is 10.5 MB. The limit is 15.8 MB, 1.5 times the fresh delta.</Step>
+<Step cells="anchor d1 d2 d3 glue _" title="14 October: add" value="30.4 MB">The stack is 40.9 MB and the limit is 46.3 MB.</Step>
+<Step cells="anchor d1 d2 d3 d4 glue" title="15 October: add" value="0.2 MB">The stack is 41.1 MB and the limit is 46.5 MB.</Step>
+<Step cells="anchor fresh glue _ _ _" range="1..1" title="21 October: fresh delta" value="36.3 MB">The stack would be 65.0 MB and the limit is 54.5 MB. One fresh delta takes its place.</Step>
+</Walkthrough>
+
+Each `d` cell is the delta of one update. The stack passes the limit only when it has many old copies of the same files. So a new server downloads the anchor and at most 1.5 times the delta it needs.
+
+There are 2 more rules:
+
+- **Too many layers:** make a fresh delta before the image reaches 125 layers, whatever its size.
+- **Fresh delta close to the full size:** build a full image. It becomes the new anchor.
 
 ## How a build makes it
 
@@ -72,7 +122,7 @@ A delta is one more part in the shared parts repository, `fc-parts`. Its tag is 
 ```mermaid
 flowchart LR
   press[Press]:::info --> plan[Plan parts]
-  plan --> same[Same tag as the anchor]
+  plan --> same[Same tag as the last image]
   plan --> delta[Write the delta]
   same --> assemble[Assemble]
   delta --> parts[(fc-parts)]
@@ -80,9 +130,9 @@ flowchart LR
   assemble --> image[(Bench image)]
 ```
 
-<Step show="press plan" title="Send the anchor">Press sends the part list of the group's anchor with the build.</Step>
-<Step show="plan same" title="Same part">A part with the same tag as in the anchor needs no work.</Step>
-<Step show="plan delta parts" title="Changed part">The agent compares the files with the anchor part and pushes only the delta.</Step>
+<Step show="press plan" title="Send the last image">Press sends the part lists of the group's last image and of its anchor with the build.</Step>
+<Step show="plan same" title="Same part">A part with the same tag as in the last image needs no work.</Step>
+<Step show="plan delta parts" title="Changed part">The agent compares the files with the last image, or with the anchor for a fresh delta. It pushes only the delta.</Step>
 <Step show="same parts assemble image" title="Assemble">The image lists the anchor parts, then the deltas, then the glue. No layer is copied.</Step>
 
 </Walkthrough>
@@ -91,10 +141,10 @@ The current parts build already does most of this. These pieces are new:
 
 | Where | Change |
 | --- | --- |
-| Deploy Candidate Build | `image_parts`: the part tags of the image, in order |
+| Deploy Candidate Build | `image_parts`: the layers of the image in order, and the part version that each app and package layer now has |
 | Release Group | `image_anchor`: a link to the build that is the anchor |
-| Agent, plan step | Compare each part tag with the anchor's list, and name the deltas |
-| Agent, build step | Write the delta from the 2 file lists. Keep the file lists on the build server |
+| Agent, plan step | Compare each part tag with the last image, apply the 1.5 rule once for the whole stack, and name the deltas |
+| Agent, build step | Write the delta from the 2 file lists, with one function for all parts. Keep the file lists on the build server |
 | Agent, assemble step | Nothing. It already takes a list of parts |
 
 Start with one anchor for each group. Later, groups with the same base and apps can link to the same anchor build. A server then downloads and stores those layers once.
@@ -142,39 +192,55 @@ Two jobs are missing today: one for old parts, and a scheduled sweep in the regi
 The new daily job for `fc-parts` keeps a part when one of these is true, and deletes the tag of every other part:
 
 - The part is in the current anchor of an enabled group.
+- The part is in the latest image of an enabled group. Without this rule, a group with no build for 14 days loses its stack.
 - A build of the last 14 days used it. The 14 days are a proposal.
 
-It reads both facts from Press, from `image_anchor` and `image_parts`. There is no usage counter that can go wrong. If a deleted part is needed again, the next build makes it again.
+It reads these facts from Press, from `image_anchor` and `image_parts`. There is no usage counter that can go wrong. If a deleted part is needed again, the next build makes it again.
 
 <Note tone="warn" title="The sweep needs a pause in pushes">
 The registry sweep deletes layers that no image lists. A push that is not finished has layers and no list yet, so the sweep can delete them. Set the registry to read-only, or hold the builds, while it runs.
 </Note>
 
-## The life of one anchor
+## How long an anchor stays
 
-This example follows anchor A, from its first build until its data is gone.
+There is no fixed time. The anchor layers stay as long as one image uses them, and every image on that anchor uses them.
+
+| Place | When the anchor layers go |
+| --- | --- |
+| App server | The last bench on the anchor is archived, then the next 6-hour cleanup |
+| Registry | The last image on the anchor is deleted, then the next sweep |
+| `fc-parts` tags | 14 days after the last build that used them, when no enabled group needs them |
+
+An anchor can probably stay for months. After 11 weeks, the fresh delta of frappe, erpnext and hrms was 56 MB, against 85 MB for their full source. The Python and JS layers are much larger than the source.
+
+A long life costs little disk, because all benches on the anchor share its layers. The waste is the old copies of changed files inside the anchor.
+
+This example follows anchor A until its data is gone:
 
 <Timeline>
-  <Event time="Week 1" title="A is built" tone="info">A full image. The group links to it as its anchor.</Event>
-  <Event time="Week 2" title="A is in use" tone="ok">Each update in weeks 2 and 3 downloads only deltas. The parts of A stay in `fc-parts`.</Event>
-  <Event time="Week 4" title="B takes its place" tone="warn">The deltas are too large. The server downloads B in full, once. It now holds A and B.</Event>
-  <Event time="Week 5" title="App server frees A">The last bench on A is archived. The 6-hour cleanup removes the layers of A.</Event>
-  <Event time="Week 6" title="Registry drops A">No build has used A for 14 days. The daily jobs delete the image and part tags. The next sweep frees the data.</Event>
+  <Event time="1" title="A is built" tone="info">A full image. The group links to it as its anchor.</Event>
+  <Event time="2" title="Each update stacks a delta on A" tone="ok">Servers download only the new delta. Now and then, a fresh delta takes the place of the stack.</Event>
+  <Event time="3" title="Python changes, and B takes its place" tone="warn">The base is new, so the build is a full one. The server downloads B once, and holds A and B.</Event>
+  <Event time="4" title="Old benches are archived, and the app server frees A">The next 6-hour cleanup removes the layers of A.</Event>
+  <Event time="5" title="The registry drops A, 14 days after its last build">The daily jobs delete the old images and part tags. The next sweep frees the data.</Event>
 </Timeline>
 
-## Limits
+## Limits and open questions
 
-- **First pull:** a server without the anchor downloads the anchor and the deltas.
-- **Layer count:** Docker 20.10 allows 125 layers.[^1] A group with more than about 11 apps can reach this when every part changed. This is an estimate. The fix is to put all deltas of the image in one layer.
-- **Disk:** a server holds 2 anchors from the anchor change until the old benches are archived.
+- **First pull:** a server without the anchor downloads the anchor and the stack.
+- **Layer count:** Docker 20.10 allows 125 layers.[^1] The 4-app image has 42, and one update added up to 7. So about 11 updates can reach the limit (estimate). One layer for all deltas of an update gives more room.
+- **Real layers are larger:** 28.5 MB of changed erpnext source files became a delta layer of 65 MB.
+- **Python deltas can be larger:** I resolved both versions on the same day. In production, `uv` can also pick up new versions of other packages. The fix is to give `uv` the last package list. It has no test yet.
 - **Early pull:** the 6-hour cleanup removes an anchor that no container uses. To pull anchors before a deploy, the cleanup must skip them by a label.
 
-The method and the cleanup rule are tested with a test tool. The Press fields, the agent changes and the new jobs are not built yet.
+One delta on an anchor and the cleanup of its layers are tested with a test tool. Stacks and the 1.5 rule are only simulated. The Press fields, the agent changes and the new jobs are not built yet.
 
-## Open questions
+These questions are open:
 
-- Is 25% the correct limit for a new anchor? Measure the delta size of one group over 8 weekly releases.
+- Is 1.5 the correct limit? A higher value gives fewer restarts, but uses more disk and makes the first pull larger.
+- How close to the full size must a fresh delta be before we build a new anchor?
 - Which groups can share one anchor? Count the groups with the same base and the same first apps.
 - When can the registry stop pushes for a sweep? The infrastructure team decides.
 
 [^1]: [moby v20.10.24, layer/layer_store.go line 29](https://github.com/moby/moby/blob/v20.10.24/layer/layer_store.go#L29): `maxLayerDepth = 125`.
+[^2]: [frappe v16.68.0, frappe/gettext/translate.py](https://github.com/frappe/frappe/blob/v16.68.0/frappe/gettext/translate.py): `get_translations_from_mo` and `compile_translations`.
