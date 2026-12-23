@@ -283,48 +283,21 @@ The largest single download was about 93 MB. Our limit for an update is 100 MB, 
 - **Every 3 months: a new anchor.** It has security updates, newer commits and the current app order. At its next deploy, a group gets an image on the new anchor, without the old deltas. This is one full download. A serious security fix starts a refresh at once.
 - **Before that, only for safety: fresh deltas.** Docker 20.10 stops at 125 layers. When an image gets close to 110 layers, or its deltas pass 1 GB, we replace all its deltas with one new set. The anchor stays.
 
-### One record for each part
+### Cleanup
 
-Press gets a new DocType, **Image Part**, with one record for each part. It has the key, the status, the hash of the layer, the size and the last use. A build asks Press which parts exist, and saves the list of parts that its image uses.
+Press keeps one record for each part, so it knows which images use it. A part stays while an image uses it. When no image uses it any more:
 
-```mermaid caption="The life of a part. A build can use only a ready part."
-stateDiagram-v2
-  building: Building
-  ready: Ready
-  marked: Marked
-  deleting: Deleting
-  [*] --> building
-  building --> ready: pushed
-  ready --> marked: not used for 14 days
-  marked --> ready: needed again
-  marked --> deleting: 1 day later
-  deleting --> [*]: deleted
-```
+1. **Mark it.** From now on, no new build uses this part. This is fast.
+2. **Delete it later.** A background job deletes the marked parts slowly, while builds continue.
 
-**Cleanup needs no downtime.** It has 2 phases:
-
-1. **Mark, fast.** A daily job marks the parts that no image uses. A build updates the last use of its parts before it starts, so the job cannot mark them.
-2. **Delete, slow.** A background job deletes the marked parts one by one. Builds and pushes continue.
-
-We deleted a part from a test registry during 128 pushes, and no push failed.
-
-<Note tone="warn" title="Keep the memory cache of the registry off">
-With the cache on, the registry says that a deleted layer still exists. Then a build can push a broken image without an error. Our config has it off for the main registry.
-</Note>
-
-| Place | What we delete | New work |
-| --- | --- | --- |
-| App server | Images that no container uses, every 6 hours | <Tag ok>None</Tag> |
-| Registry, images | Images that no active bench uses, each day | <Tag ok>None</Tag> |
-| Registry, parts | Parts that no image uses. We keep the anchors in use and the latest image of each group | <Tag warn>New job</Tag> |
-| Build server | Old clones, each hour. Today this also deletes the parts cache | <Tag warn>Move cache</Tag> |
+If a build needs a deleted part again, it makes the part again. We will plan the details of the cleanup later.
 
 ## The plan
 
-1. **Keys, clean base, app order and Image Part records.** The first three change the keys of all parts, so we do them together. The records save the new keys.
+1. **Keys, clean base, app order and part records.** The first three change the keys of all parts, so we do them together. The records save the new keys.
 2. **Anchors.** Press saves the app order and the commits for each Frappe version.
 3. **Deltas and repair.** The registry keeps a file list for each part.
-4. **Cleanup jobs.**
+4. **Cleanup.**
 5. **Assets.** A flag says which apps publish them. All other apps get our own build.
 6. **ARM servers.** They need their own anchors. Until then, they use the normal build.
 
@@ -335,9 +308,8 @@ We turn it on for one bench group at a time. For some groups, we also do a norma
 | Parts and keys, through Press to a server | <Tag ok>Tested</Tag> |
 | One delta: 126,078 files, all the same as in a full build | <Tag ok>Tested</Tag> |
 | Repair layer, with real frappe layers and 200,000 random updates | <Tag ok>Tested</Tag> |
-| Delete a part while builds push | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
-| Anchors, final keys, app order, group packages, asset flag, Image Part, cleanup jobs | <Tag>Design</Tag> |
+| Anchors, final keys, app order, group packages, asset flag, part records, cleanup | <Tag>Design</Tag> |
 
 <Details summary="Problems in the prototype to fix first">
 
@@ -360,5 +332,4 @@ We turn it on for one bench group at a time. For some groups, we also do a norma
 
 Still open:
 
-- Does the delete also work on S3 storage? The test registry used a local disk, and production uses S3.
 - How many v15 groups can move to the most used tool versions? This would let more groups share an anchor.
