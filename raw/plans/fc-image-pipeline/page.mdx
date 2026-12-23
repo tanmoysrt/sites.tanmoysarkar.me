@@ -84,6 +84,8 @@ Three rules keep the anchor shared:
 
 A group with another Node, Python or pip version gets another base, and its own copy of the layers above it. We make a base only when a group needs it. On v16, 5 bases cover 99% of the groups.
 
+The pipeline uses the versions that the bench group has, and never changes them. If old groups have too many different versions, we can change them once by hand.
+
 <Details summary="What the bench groups in production use">
 
 This covers the enabled groups with an active bench, on 23 December 2026.
@@ -321,7 +323,7 @@ We turn it on for one bench group at a time. For some groups, we also do a norma
 
 </Details>
 
-## Risks and open questions
+## Risks
 
 - **More disk on app servers.** After 11 weeks, the deltas of one group can be about 655 MB (estimate).
 - **Many layers.** 11 weeks of updates give about 106 layers (estimate), and we stop at 110. So a group with many updates can need fresh deltas before the refresh.
@@ -329,7 +331,3 @@ We turn it on for one bench group at a time. For some groups, we also do a norma
 - **Install scripts of system packages run later than today.** A script that depends on the old order can behave differently.
 - **All servers use one registry login.** This is so today, but shared parts make it more important. A second login that can only read would be safer.
 - **The rest of a deploy is not faster yet.** On our test server, a new bench took 19.9 s, and most of that was the bench setup.
-
-Still open:
-
-- How many v15 groups can move to the most used tool versions? This would let more groups share an anchor.
