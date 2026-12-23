@@ -140,14 +140,14 @@ Each key has the recipe version, the CPU type and the part name. The rest is onl
 | App: JS packages | `yarn.lock`, `dependencies` in `package.json`, Node version |
 | App: code | Branch, commit |
 | App: published JS and CSS | Repository, commit |
-| App: JS and CSS that we build | Repository, commit, Node version, build variables, frappe's frontend files |
+| App: JS and CSS that we build | Repository, commit, Node version, frappe's frontend files, and build variables for a custom app |
 | App: info | Python core key, package files, translations, Babel version |
 | Group packages | Base key, package list, install scripts, code server |
 | Group Python | Python core key, extra package list, group packages key, build variables |
 | Delta | Old key and new key of the changed part |
 | Repair | Layers of the old image, keys of all new parts |
 
-For example, the Python core uses frappe's package list and not the frappe commit. So most frappe commits do not build it again. Glue has no key, because we make it for each image.
+For example, the Python core uses frappe's package list and not the frappe commit. So most frappe commits do not build it again. It also uses the base key, because packages such as `mysqlclient` are compiled with the system libraries in the base. Glue has no key, because we make it for each image.
 
 <Details summary="How is our key different from Docker's own hash?">
 
@@ -283,6 +283,8 @@ Variables are in the image settings, so a change needs no new layer except the g
 <Layers kept={["All layers except the glue"]} added={["Glue"]} size="a few kB" />
 
 A few variables change a build, such as `PIP_ONLY_BINARY`. Then we also build group Python and the custom apps again. Shared parts never use the variables of a group.
+
+A token, such as `NPM_TOKEN`, is only a build secret. It never goes into a key or a layer.
 
 ### Python, Node or pip version
 
