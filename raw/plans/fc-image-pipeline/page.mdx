@@ -52,9 +52,9 @@ The build time does not include the code download and the checks. A full build i
 
 ### The 8 layers
 
-This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top.
+This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top. A row can be more than one layer: each app has its own.
 
-| | Layer | What is in it | Who shares it |
+| | Layer | What is in it | Who shares it on a server |
 | --- | --- | --- | --- |
 | 1 | **Base** | Ubuntu, Python, Node, pip, system tools | Groups with the same tool versions |
 | 2 | **Python core** | frappe's Python packages | Groups with the same tool versions |
@@ -65,7 +65,7 @@ This is the full image, from bottom to top. Shared layers are at the bottom, and
 | 7 | **Deltas** | Changes since the first image | Groups with the same change |
 | 8 | **Glue** | `apps.txt`, the bench settings and the folders for container mounts | Nobody |
 
-App info is the small set of files that tells Python where the app is, and the compiled translations of the app. Environment variables are not a layer. They are in the image settings.
+App info tells Python where the app is, and has the compiled translations. Environment variables are not a layer. They are in the image settings.
 
 ### The anchor
 
@@ -83,7 +83,7 @@ flowchart LR
 
 Three rules keep it shared:
 
-1. **Fixed commits.** Each Frappe version, also develop, has one fixed commit for each public app. Newer commits come as deltas.
+1. **Fixed commits.** Each Frappe version, also develop, has one fixed commit for each public app. Newer commits come as deltas. Every 3 months we make a new anchor. We call this a **refresh**.
 2. **One app order.** frappe is first. Then come the public apps, the most used first. But if hrms needs erpnext, erpnext always comes before hrms.
 3. **No group settings.** Everything that belongs to one group goes above the public apps.
 
@@ -108,6 +108,7 @@ This covers the enabled groups with an active bench, on 23 December 2026. A set 
 | | v16 | v15 |
 | --- | --- | --- |
 | Different sets of tool versions | 25 | 302 |
+| Different Python versions, each with its own Python core | 2 | 5 |
 | Groups on the most used set | 67% | 47% |
 | Groups on the 5 most used sets | 99% | 61% |
 | Groups that start with frappe, erpnext, hrms | 52% | 63% |
@@ -116,7 +117,7 @@ Of all groups, 0.5% have extra system packages, 1.3% have environment variables,
 
 </Details>
 
-### The key of each part
+### The key of a part
 
 A **key** is a hash of everything that goes into a part. It is also the name of the part in our image registry, the server that stores all parts. Before a build, we ask: does this name exist? If yes, we skip the work.
 
@@ -131,23 +132,7 @@ hash(
 = src-frappe-b4c1f467dbd608c96c121116
 ```
 
-Each key has the recipe version, the CPU type and the part name. The rest is only what matters for that part:
-
-| Part | Its key also uses |
-| --- | --- |
-| Base | Tool versions, system packages, copied files, refresh date |
-| Python core | Base key, frappe's exact package list |
-| App: JS packages | `yarn.lock`, `dependencies` in `package.json`, Node version |
-| App: code | Branch, commit |
-| App: published JS and CSS | Repository, commit |
-| App: JS and CSS that we build | Repository, commit, Node version, frappe's frontend files, and build variables for a custom app |
-| App: info | Python core key, package files, translations, Babel version |
-| Group packages | Base key, package list, install scripts, code server |
-| Group Python | Python core key, extra package list, group packages key, build variables |
-| Delta | Old key and new key of the changed part |
-| Repair | Layers of the old image, keys of all new parts |
-
-For example, the Python core uses frappe's package list and not the frappe commit. So most frappe commits do not build it again. It also uses the base key, because packages such as `mysqlclient` are compiled with the system libraries in the base. Glue has no key, because we make it for each image.
+One rule keeps the keys correct: **a part build sees only the inputs that are in its key**. If we forget an input, the build fails. It never uses a wrong old part.
 
 <Details summary="How is our key different from Docker's own hash?">
 
@@ -155,9 +140,56 @@ Our key exists **before** the build and answers "must we build this?". Docker ma
 
 </Details>
 
+### What each part depends on
+
+Some parts need the base, and some do not. The base is the **system** (Ubuntu, system packages and Python) plus the **tools** (Node, pip, bench and others).
+
+```mermaid caption="An arrow means: a change here gives the next part a new key. The app parts do not follow the base."
+flowchart TB
+  system[System]:::info --> base[Base]:::info
+  system --> core[Python core]:::info
+  base --> packages[Group packages]
+  packages --> python[Group Python]
+  core --> python
+  commit[App commit]:::ok --> app[App parts]:::ok
+```
+
+In the same order as the layers:
+
+| Part | Needs from the base | Also gets a new key when this changes |
+| --- | --- | --- |
+| Base | The system | Tool versions, copied files |
+| Python core | The system | frappe's package list |
+| App: code | **Nothing** | Branch, commit |
+| App: JS packages | **Nothing** | `yarn.lock`, the dependencies in `package.json` |
+| App: published JS and CSS | **Nothing** | Repository, branch, commit |
+| App: JS and CSS that we build | Node major version | Commit, frappe's frontend files, build variables of a custom app |
+| App: info | Python version | Package files, README, licence, translations, frappe's Babel version |
+| Group packages | All of it | Package list, install scripts, code server |
+| Group Python | The system, with the group packages | Python core key, extra package list, build variables |
+
+So a new Node version does not build the Python core, the app code or the JS packages again. The system also has a refresh date, for security updates. Glue has no key, because we make it for each image.
+
+<Details summary="How do we know that these inputs are enough?">
+
+We built the same parts in different ways and compared all files:
+
+| Part | What we changed | Result |
+| --- | --- | --- |
+| JS packages of frappe v15 | Node 18, 20, 22 and 24 | The same 20,990 files |
+| Python core | A base without Node, pip and bench | The same 40,079 files, except 2 packages that we compile |
+| App info of frappe | A base without Node, pip and bench | The same 9 files |
+| JS and CSS of crm | Node 24.12 and 24.24 | The same 588 files, except some debug maps |
+
+- **The 2 compiled packages**, `mysqlclient` and `pycups`, also differ between 2 builds on the same base. They use system libraries, so the Python core needs the system.
+- **`.yarn-integrity`** is the only JS file that differs. It is only a note from Yarn, so we delete it.
+- **frappe's frontend files** are all files except Python, translations, docs and tests. A short list of folders is not safe: crm uses `frappe/ui`, and that folder uses `frappe/geo/country_info.json`.
+
+</Details>
+
 <Details summary="Why do all build servers need the same package list?">
 
-Two servers can pick different package versions on different days. Then the keys differ and nothing is shared. So we store the exact list next to the parts, and start each new list from the last one.
+Two servers can pick different package versions on different days. Then the keys differ and nothing is shared. So we store the exact list, with the hash of each package file, in the registry. A list belongs to one set of package files, Python version and package index. A new list starts from the last one.
 
 </Details>
 
@@ -165,7 +197,7 @@ Two servers can pick different package versions on different days. Then the keys
 
 ### From a commit to a server
 
-We compare the keys with the last image. **With the same key, keep the layer. With a new key, add a delta on top.** Example: a group deploys a new frappe commit.
+We compare the keys with the last image. **With the same key, keep the layer. With a new key, add a delta on top.** Example: a group deploys a new frappe commit. **Assets** are the built JS and CSS.
 
 <Walkthrough>
 
@@ -179,13 +211,13 @@ flowchart LR
   assemble --> server[Server]:::ok
 ```
 
-<Step show="gate" title="Get the assets">Assets are the built JS and CSS. Wait for the published ones, or build them.</Step>
+<Step show="gate" title="Get the assets">Wait for the published ones, or build them.</Step>
 <Step show="keys" title="Make the keys">In this example, only frappe's code and assets have new keys.</Step>
 <Step show="build" title="Build the new parts">All other parts are in the registry already.</Step>
 <Step show="delta" title="Make the delta">Compare the old and the new frappe. Keep only the changed files.</Step>
 <Step show="check" title="Check the result">Does the image have the correct files with the correct content? If not, add a repair layer.</Step>
 <Step show="assemble" title="Assemble">Write the list of layers. Add the glue and the environment variables.</Step>
-<Step show="server" title="Pull">The server downloads the delta and the glue. It has the rest.</Step>
+<Step show="server" title="Pull">The server downloads the delta, the glue and the repair layer, if there is one. It has the rest.</Step>
 
 </Walkthrough>
 
@@ -195,13 +227,13 @@ A delta depends only on the old part and the new part. So we build and store it 
 
 Some apps publish their built JS and CSS for each commit. Their release opens for deploy when these files are ready. If the files are missing or late, we build them ourselves. Only the built files go into the layer.
 
-The result is a part in the registry, so other groups use it again. This is the job of the asset store today, so we remove the asset store.
+The result is a part in the registry, so other groups use it again. The asset store does this job today, so we remove it.
 
 <Details summary="How do we stop bad files from a fork?">
 
 A fork has the same commits as the original app, but it can publish different JS and CSS. So we have 4 rules:
 
-1. **The repository is in the key**, so a fork gets its own part.
+1. **The repository and the branch are in the key**, so a fork gets its own part.
 2. **We download only from trusted repositories.** A flag on the App Source says which ones.
 3. **We check each path in the archive.** If a file points outside its app folder, the build stops.
 4. **We build the assets of a custom app alone**, with only frappe, so that it cannot change another app.
@@ -214,7 +246,7 @@ A delta knows only its own part. So it can hide a file that another part needs. 
 
 <Walkthrough>
 <Cells size={4} />
-<Step cells="1.4.5 1.4.3 _ _" range="1..1" title="Before" value="bench has 1.4.3">The Python core has 1.4.5. Group Python is above it, so the bench uses 1.4.3.</Step>
+<Step cells="1.4.5 1.4.3 _ _" range="1..1" title="Before" value="bench has 1.4.3">The Python core has 1.4.5. Group Python deletes it and adds 1.4.3.</Step>
 <Step cells="1.4.5 1.4.3 delete _" range="2..2" title="Only the delta" value="bench has nothing">The core delta deletes duckdb. In Docker, this hides both versions below.</Step>
 <Step cells="1.4.5 1.4.3 delete 1.4.3" range="3..3" title="With a repair layer" value="bench has 1.4.3">The check finds the lost files and puts them back on top.</Step>
 </Walkthrough>
@@ -231,10 +263,10 @@ This is the most common case. A new frappe release is also just a new commit. We
 
 The sizes are for the code of one release. Assets add a little more. A commit that nobody deploys builds nothing.
 
-A frappe release can change more parts:
+A frappe release can also change other parts:
 
-- **Python packages:** see [Python packages of frappe](#python-packages-of-frappe).
-- **Frontend files:** we also build the JS and CSS again for apps that do not publish them. An app whose files stay the same needs no delta.
+- **Its Python packages:** see [Python packages of frappe](#python-packages-of-frappe).
+- **Its frontend files:** we also build the JS and CSS of apps that do not publish them.
 
 ### Other branch or older commit
 
@@ -270,13 +302,13 @@ Another app adds, updates or removes a package. Only group Python changes. The P
 
 ### Apps that need other versions
 
-`uv` picks one version that works for all apps. If no version works, the build stops and shows the error from `uv`. If the Python core has a different version, group Python puts the correct one on top.
+`uv`, the tool that installs our Python packages, picks one version that works for all apps. If no version works, the build stops and shows the error from `uv`. If the Python core has a different version, group Python deletes that one and adds the correct one.
 
 ### New system package
 
 A group adds a package, such as `ffmpeg`. We build the group packages again, and a delta with the new files. Group Python can use system packages, so we build it again too. If its result is the same, it needs no delta.
 
-<Layers kept={["Base", "Python core", "All apps", "Group Python", "Older deltas"]} added={["Group packages delta", "Group Python delta, if changed", "Glue"]} size="the size of the package" />
+<Layers kept={["Base", "Python core", "All apps", "Group packages", "Group Python", "Older deltas"]} added={["Group packages delta", "Group Python delta, if changed", "Glue"]} size="the size of the package" />
 
 ### Environment variables
 
@@ -286,14 +318,23 @@ Variables are in the image settings, so a change needs no new layer except the g
 
 A few variables change a build, such as `PIP_ONLY_BINARY`. Then we also build group Python and the custom apps again. Shared parts never use the variables of a group.
 
+<Details summary="What about passwords and tokens?">
+
 Some variables are secrets: a password or token that only the build needs. For example, a custom app can use `NPM_TOKEN` to download private npm packages. Such a variable gets a **Build secret** checkbox:
 
 - **Checked:** only the build gets the value. It is not in a key, a layer or the image settings, so the running bench does not have it.
 - **Not checked:** the variable works as today. This is the default.
 
+</Details>
+
 ### Python, Node or pip version
 
-With another version, the group needs another base. So everything above it is new for the server. If another group on the server uses the same base, the server has it already.
+With another version, the group needs another base. We build only what depends on it:
+
+- **Node or pip:** the base, and the group packages and group Python if the group has system packages. A new Node major version also builds the JS and CSS of apps that do not publish them.
+- **Python:** the base, the Python packages and the app info.
+
+The download is larger, because every layer above the base is new for the server. If another group on the server uses the same base, the server has it already.
 
 <Layers kept={[]} added={["Base", "Python core", "All apps", "Group layers", "Glue"]} size="full, once" />
 
@@ -387,7 +428,6 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 
 <Details summary="Smaller risks">
 
-- **Sharing on a server has a limit.** Docker 20.10 reuses a layer only when all layers below it are the same. Other groups still save the build and the registry space.
 - **Install scripts of system packages run later than today.** A script that depends on the old order can behave differently.
 - **All servers use one registry login.** This is so today, but shared parts make it more important. A second login that can only read would be safer.
 - **The rest of a deploy is not faster yet.** On our test server, a new bench took 19.9 s, and most of that was the bench setup.
@@ -398,7 +438,7 @@ We turn on the new pipeline for one group at a time. These groups stay on the no
 
 ### Steps
 
-1. **Keys, clean base, app order and part records.** The first three change the keys of all parts, so we do them together. The records save the new keys. The **Build secret** checkbox is also part of this step.
+1. **Keys, clean base, app order and part records.** The keys and the base change every part, so we do them together. The **Build secret** checkbox is also part of this step.
 2. **Anchors.** Press saves the app order and the commits for each Frappe version.
 3. **Deltas and repair.** The registry keeps a file list for each part.
 4. **Cleanup.**
@@ -415,6 +455,7 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 | Parts and keys, through Press to a server | <Tag ok>Tested</Tag> |
 | One delta: 126,078 files, all the same as in a full build | <Tag ok>Tested</Tag> |
 | Repair layer, with real frappe layers and 200,000 random updates | <Tag ok>Tested</Tag> |
+| What each part depends on | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
 | Anchors, final keys, app order, group packages, asset rules, build secrets, part records, cleanup | <Tag>Design</Tag> |
 
@@ -422,7 +463,11 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 
 - With the old "delta builds" option on, it can build the previous commit.
 - It accepts file paths from an asset archive without a check, so an archive could write outside its app.
-- Its asset key and its saved archive do not include the repository.
+- Every key includes the full base, so a new Node version builds all parts again.
+- Other apps of the group can change its Python core.
+- It reads the app code from the disk of the build server. It must read it from the commit.
+- Yarn and the Python build tools have no fixed version.
+- Its asset key and its saved archive do not include the repository and the branch.
 - It does not make the folders for container mounts. The glue must make them.
 - A change in `supervisord.conf` does not change the base key.
 - It calls the registry only once, and it does not show build errors in the dashboard like the normal build.
