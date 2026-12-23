@@ -34,7 +34,7 @@ Cut the image into parts, such as the code of one app. If we have built a part b
 Keep the old layers. Put the changed files in a small new layer on top. We call it a **delta**.
 </Card>
 <Card title="3. Share the bottom" tone="info">
-All groups on one Frappe version start from the same bottom layers. We call them the **anchor**.
+Groups with the same Frappe, Python and Node versions start from the same bottom layers. We call them the **anchor**.
 </Card>
 </Columns>
 
@@ -55,8 +55,8 @@ This is the full image, from bottom to top. What many groups share is at the bot
 
 | | Layer | What is in it | Who shares it |
 | --- | --- | --- | --- |
-| 1 | **Base** | Ubuntu, Python, Node, system tools | All groups on one Frappe version |
-| 2 | **Python core** | frappe's Python packages | All groups on one Frappe version |
+| 1 | **Base** | Ubuntu, Python, Node, pip, system tools | Groups with the same tool versions |
+| 2 | **Python core** | frappe's Python packages | Groups with the same tool versions |
 | 3 | **Public apps** | Code, built JS and CSS, and app info of each app | Groups with the same first apps |
 | 4 | **Group packages** | Extra system packages, such as `ffmpeg` | Groups with the same list |
 | 5 | **Group Python** | Python packages that the other apps add | Groups with the same list |
@@ -78,9 +78,26 @@ flowchart LR
 
 Three rules keep the anchor shared:
 
-1. **Fixed commits.** Each Frappe version, also develop, has one anchor with one fixed commit for each public app. Newer commits come as deltas.
+1. **Fixed commits.** Each Frappe version, also develop, has one fixed commit for each public app. Newer commits come as deltas.
 2. **One app order.** frappe is first. Then come the public apps, the most used first. But if hrms needs erpnext, erpnext always comes before hrms.
 3. **No group settings.** Extra packages go above the public apps. Environment variables are not a layer. They are in the image settings.
+
+A group with another Node, Python or pip version gets another base, and its own copy of the layers above it. We make a base only when a group needs it. On v16, 5 bases cover 99% of the groups.
+
+<Details summary="What the bench groups in production use">
+
+This covers the enabled groups with an active bench, on 23 December 2026.
+
+| | v16 | v15 |
+| --- | --- | --- |
+| Different sets of tool versions | 25 | 302 |
+| Groups on the most used set | 67% | 47% |
+| Groups on the 5 most used sets | 99% | 61% |
+| Groups that start with frappe, erpnext, hrms | 52% | 63% |
+
+So v15 groups share less than v16 groups. Of all groups, 0.5% have extra system packages, 1.3% have environment variables, 1.9% have more than 25 apps, and 76% have a custom app or a fork.
+
+</Details>
 
 <Details summary="Why the most used app comes first">
 
@@ -221,7 +238,7 @@ We proved all 3 steps on Docker 20.10 with the real frappe image. The **repair l
 | 2 apps need versions that do not fit | The build stops and shows the error from `uv` | <Tag>Nothing</Tag> |
 | System package added | Group packages, delta | <Tag warn>That package</Tag> |
 | Environment variable changed | Nothing, if no app build uses it | <Tag>Nothing</Tag> |
-| New Python or Node version | New base and all parts that use it | <Tag bad>Full, once</Tag> |
+| New Python, Node or pip version | The base for that version, if it is new for us, and the parts that use it | <Tag bad>Full, once</Tag> |
 
 ### A group or a server changes
 
@@ -266,21 +283,47 @@ The largest single download was about 93 MB. Our limit for an update is 100 MB, 
 - **Every 3 months: a new anchor.** It has security updates, newer commits and the current app order. At its next deploy, a group gets an image on the new anchor, without the old deltas. This is one full download. A serious security fix starts a refresh at once.
 - **Before that, only for safety: fresh deltas.** Docker 20.10 stops at 125 layers. When an image gets close to 110 layers, or its deltas pass 1 GB, we replace all its deltas with one new set. The anchor stays.
 
-**Cleanup has one rule: a layer stays while an image uses it.**
+### One record for each part
+
+Press gets a new DocType, **Image Part**, with one record for each part. It has the key, the status, the hash of the layer, the size and the last use. A build asks Press which parts exist, and saves the list of parts that its image uses.
+
+```mermaid caption="The life of a part. A build can use only a ready part."
+stateDiagram-v2
+  building: Building
+  ready: Ready
+  marked: Marked
+  deleting: Deleting
+  [*] --> building
+  building --> ready: pushed
+  ready --> marked: not used for 14 days
+  marked --> ready: needed again
+  marked --> deleting: 1 day later
+  deleting --> [*]: deleted
+```
+
+**Cleanup needs no downtime.** It has 2 phases:
+
+1. **Mark, fast.** A daily job marks the parts that no image uses. A build updates the last use of its parts before it starts, so the job cannot mark them.
+2. **Delete, slow.** A background job deletes the marked parts one by one. Builds and pushes continue.
+
+We deleted a part from a test registry during 128 pushes, and no push failed.
+
+<Note tone="warn" title="Keep the memory cache of the registry off">
+With the cache on, the registry says that a deleted layer still exists. Then a build can push a broken image without an error. Our config has it off for the main registry.
+</Note>
 
 | Place | What we delete | New work |
 | --- | --- | --- |
 | App server | Images that no container uses, every 6 hours | <Tag ok>None</Tag> |
 | Registry, images | Images that no active bench uses, each day | <Tag ok>None</Tag> |
-| Registry, parts | Parts not used for 14 days. We keep the anchors and the latest image of each group | <Tag warn>New job</Tag> |
-| Registry, disk | Files of deleted layers. No build can push during this job | <Tag warn>Schedule</Tag> |
+| Registry, parts | Parts that no image uses. We keep the anchors in use and the latest image of each group | <Tag warn>New job</Tag> |
 | Build server | Old clones, each hour. Today this also deletes the parts cache | <Tag warn>Move cache</Tag> |
 
 ## The plan
 
-1. **Keys, clean base and app order.** Each of them changes the keys of all parts, so we do them first and together.
+1. **Keys, clean base, app order and Image Part records.** The first three change the keys of all parts, so we do them together. The records save the new keys.
 2. **Anchors.** Press saves the app order and the commits for each Frappe version.
-3. **Deltas and repair.** Press saves the parts of each image. The registry keeps a file list for each part.
+3. **Deltas and repair.** The registry keeps a file list for each part.
 4. **Cleanup jobs.**
 5. **Assets.** A flag says which apps publish them. All other apps get our own build.
 6. **ARM servers.** They need their own anchors. Until then, they use the normal build.
@@ -292,8 +335,9 @@ We turn it on for one bench group at a time. For some groups, we also do a norma
 | Parts and keys, through Press to a server | <Tag ok>Tested</Tag> |
 | One delta: 126,078 files, all the same as in a full build | <Tag ok>Tested</Tag> |
 | Repair layer, with real frappe layers and 200,000 random updates | <Tag ok>Tested</Tag> |
+| Delete a part while builds push | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
-| Anchors, final keys, app order, group packages, asset flag, cleanup | <Tag>Design</Tag> |
+| Anchors, final keys, app order, group packages, asset flag, Image Part, cleanup jobs | <Tag>Design</Tag> |
 
 <Details summary="Problems in the prototype to fix first">
 
@@ -316,5 +360,5 @@ We turn it on for one bench group at a time. For some groups, we also do a norma
 
 Still open:
 
-- How many groups have extra packages, and which apps are used most? This needs a count in Press.
-- When can pushes to the registry stop for cleanup? The infrastructure team decides.
+- Does the delete also work on S3 storage? The test registry used a local disk, and production uses S3.
+- How many v15 groups can move to the most used tool versions? This would let more groups share an anchor.
