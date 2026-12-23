@@ -164,7 +164,12 @@ Our key exists **before** the build and answers "must we build this?". Docker ma
 
 <Details summary="Why is the repository in the JS and CSS key?">
 
-A fork has the same commits as the original app, but it can publish other JS and CSS files. With only the commit in the key, files from a fork could reach every group. Also, only parts from our own repositories go into the anchor.
+A fork has the same commits as the original app, but it can publish other JS and CSS files. With only the commit in the key, files from a fork could reach every group. So we use 4 rules:
+
+1. The repository is in the key.
+2. We download published files only from repositories that we trust. A flag on the App Source says which ones. The flag is not on the App, because a fork uses the same App.
+3. We check each path in the downloaded archive. If a file points outside its app folder, the build stops.
+4. We build the files of each custom app alone, with only frappe, so that it cannot change another app.
 
 </Details>
 
@@ -300,7 +305,7 @@ If a build needs a deleted part again, it makes the part again. We will plan the
 2. **Anchors.** Press saves the app order and the commits for each Frappe version.
 3. **Deltas and repair.** The registry keeps a file list for each part.
 4. **Cleanup.**
-5. **Assets.** A flag says which apps publish them. All other apps get our own build.
+5. **Assets.** A flag on the App Source says which repositories publish them. All other apps get our own build.
 6. **ARM servers.** They need their own anchors. Until then, they use the normal build.
 
 We turn it on for one bench group at a time. For some groups, we also do a normal build and compare all files of the 2 images. This is the state today:
@@ -317,6 +322,7 @@ We turn it on for one bench group at a time. For some groups, we also do a norma
 
 - With the old "delta builds" option on, it can build the previous commit.
 - It accepts file paths from an asset archive without a check, so an archive could write outside its app.
+- Its asset key and its saved archive do not include the repository.
 - It does not make the folders for container mounts.
 - A change in `supervisord.conf` does not change the base key.
 - It calls the registry only once, and it does not show build errors in the dashboard like the normal build.

@@ -533,7 +533,12 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <p>Group Python sits on top of the Python core, so its key includes the key of the core. When the core changes, group Python gets a new key and we build it again. Often the result is the same, and then it needs no delta. Glue has no key, because we make it for each image.</p>
 <details><summary>What is app info?</summary><p>App info is the small set of files that tells Python where the app is, and the compiled translations of the app. Only frappe and erpnext need JS packages when a bench runs. For an app with an unusual Python setup, the app info key also uses the commit.</p></details>
 <details><summary>How is our key different from Docker's own hash?</summary><p>Our key exists <strong>before</strong> the build and answers &quot;must we build this?&quot;. Docker makes its hash from the finished layer, and it answers &quot;must the server download this?&quot;.</p></details>
-<details><summary>Why is the repository in the JS and CSS key?</summary><p>A fork has the same commits as the original app, but it can publish other JS and CSS files. With only the commit in the key, files from a fork could reach every group. Also, only parts from our own repositories go into the anchor.</p></details>
+<details><summary>Why is the repository in the JS and CSS key?</summary><p>A fork has the same commits as the original app, but it can publish other JS and CSS files. With only the commit in the key, files from a fork could reach every group. So we use 4 rules:</p><ol>
+<li>The repository is in the key.</li>
+<li>We download published files only from repositories that we trust. A flag on the App Source says which ones. The flag is not on the App, because a fork uses the same App.</li>
+<li>We check each path in the downloaded archive. If a file points outside its app folder, the build stops.</li>
+<li>We build the files of each custom app alone, with only frappe, so that it cannot change another app.</li>
+</ol></details>
 <details><summary>Why do all build servers need the same package list?</summary><p>Two servers can pick different package versions on different days. Then the keys differ and nothing is shared. So we store the exact list next to the parts, and start each new list from the last one.</p></details>
 <h2 id="how-an-update-works">How an update works</h2>
 <p>One rule covers every part: <strong>with the same key, keep the layer. With a new key, add a delta on top.</strong> Example: a group deploys a new frappe commit.</p>
@@ -575,7 +580,7 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <li><strong>Anchors.</strong> Press saves the app order and the commits for each Frappe version.</li>
 <li><strong>Deltas and repair.</strong> The registry keeps a file list for each part.</li>
 <li><strong>Cleanup.</strong></li>
-<li><strong>Assets.</strong> A flag says which apps publish them. All other apps get our own build.</li>
+<li><strong>Assets.</strong> A flag on the App Source says which repositories publish them. All other apps get our own build.</li>
 <li><strong>ARM servers.</strong> They need their own anchors. Until then, they use the normal build.</li>
 </ol>
 <p>We turn it on for one bench group at a time. For some groups, we also do a normal build and compare all files of the 2 images. This is the state today:</p>
@@ -583,6 +588,7 @@ svg.walk-lit .pele-edge.on .pele-marker { fill: var(--accent); }
 <details><summary>Problems in the prototype to fix first</summary><ul>
 <li>With the old &quot;delta builds&quot; option on, it can build the previous commit.</li>
 <li>It accepts file paths from an asset archive without a check, so an archive could write outside its app.</li>
+<li>Its asset key and its saved archive do not include the repository.</li>
 <li>It does not make the folders for container mounts.</li>
 <li>A change in <code>supervisord.conf</code> does not change the base key.</li>
 <li>It calls the registry only once, and it does not show build errors in the dashboard like the normal build.</li>
