@@ -50,17 +50,60 @@ We tested rules 1 and 2 with frappe, erpnext, hrms and crm:
 
 The build time does not include the code download and the checks. A full build in Press took 63 s.
 
+### Words on this page
+
+These 8 words are enough to follow the rest:
+
+| Word | Meaning |
+| --- | --- |
+| **Layer** | One compressed file with folders and files. Docker puts the layers of an image on top of each other |
+| **Image** | A list of layers, and settings such as the start command |
+| **Registry** | The server that stores all layers and lists |
+| **Part** | One piece that we build alone, such as the code of one app. It becomes one layer |
+| **Key** | The name of a part, made from everything that goes into it |
+| **Anchor** | The big layers at the bottom that many groups share |
+| **Delta** | A small layer with only the changed files of a part |
+| **Glue** | The last, very small layer with the settings files of one bench group |
+
+### The whole picture
+
+Four machines work together. A user clicks **Deploy**, and this happens:
+
+<Walkthrough>
+
+```mermaid
+flowchart LR
+  press[Press]:::info --> agent
+  subgraph build[Build server]
+    agent[Agent] --> buildkit[BuildKit]
+  end
+  agent --> registry[Registry]
+  registry --> server[App server]:::ok
+```
+
+<Step show="press" title="Press decides">It knows the apps and commits of the group, and which files are in the registry already.</Step>
+<Step show="press agent" title="The agent plans">Our program on the build server makes a key for each part. A key that exists means: no work.</Step>
+<Step show="agent buildkit" title="BuildKit builds">This is the builder in Docker. It makes only the missing parts, each as one file.</Step>
+<Step show="agent registry" title="The agent assembles">It uploads the new files and a list of layers. This list is the image.</Step>
+<Step show="registry server" title="The server pulls">Docker reads the list, downloads only the layers that it does not have, and starts the bench.</Step>
+
+</Walkthrough>
+
+**New here?** Read [The 9 layers](#the-9-layers) next, then [How a build works](#how-a-build-works). The other sections are for one question each, such as "what if the Node version changes?".
+
 ## The image
 
 ### The 9 layers
 
-This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top. The system and the tools are one layer each. Each app has up to 3 layers.
+This is the full image, from bottom to top. Shared layers are at the bottom, and the layers of one group are at the top. The system and the tools are one layer each.
+
+Each app has 3 layers: its code, its built JS and CSS, and its **app info**. App info tells Python where the app is, and has the compiled translations. A few apps, such as frappe and erpnext, also have a layer with JS packages that they need when they run.
 
 | | Layer | What is in it | Who shares it on a server |
 | --- | --- | --- | --- |
 | 1 | **System** | Ubuntu, system packages, Python | Groups with the same Python version |
 | 2 | **Python core** | frappe's Python packages | Groups with the same Python version |
-| 3 | **Public apps** | Code, JS packages with the built JS and CSS, and app info of each app | Groups with the same first apps |
+| 3 | **Public apps** | Code, built JS and CSS, and app info of each app | Groups with the same first apps |
 | 4 | **Tools** | Node, Yarn, pip, bench, wkhtmltopdf | Groups with the same tool versions |
 | 5 | **Group packages** | Extra system packages, such as `ffmpeg` | Groups with the same list |
 | 6 | **Group Python** | Python packages that the other apps add | Groups with the same list |
@@ -68,7 +111,7 @@ This is the full image, from bottom to top. Shared layers are at the bottom, and
 | 8 | **Deltas** | Changed files of layers 2 to 7, and a repair layer if needed | Groups with the same change |
 | 9 | **Glue** | Small config files, such as `apps.txt` and `supervisord.conf`, and the folders for container mounts | Nobody |
 
-App info tells Python where the app is, and has the compiled translations. Environment variables are not in the image. The bench gets them [when it starts](#environment-variables).
+Environment variables are not in the image. The bench gets them [when it starts](#environment-variables).
 
 ### The anchor
 
@@ -213,7 +256,7 @@ A new list starts from the last one. The list of a group starts from frappe's li
 
 ### From a commit to a server
 
-We compare the keys with the last image. **With the same key, keep the layer. With a new key, add a delta on top.** So every update is a patch. The old patch build, which changes a running container and saves it, is not used in the new pipeline. Example: a group deploys a new frappe commit. **Assets** are the built JS and CSS.
+We compare the keys with the last image. **With the same key, keep the layer. With a new key, add a delta on top.** So every update is a patch. The old patch build, which changes a running container and saves it, is not used in the new pipeline. Example: a group deploys a new frappe commit. Its built JS and CSS are called **assets**.
 
 <Walkthrough>
 
@@ -237,9 +280,237 @@ flowchart LR
 
 </Walkthrough>
 
-The agent on the build server uploads each new file. It first registers the hash of the file in Press, then uploads the file and checks that it is there. So Press knows every file in the registry.
-
 A delta depends only on the old part and the new part. So we build and store it once, and every group with the same change can use it.
+
+### How a part is made
+
+Today, one long Dockerfile makes the whole image. Each line stands on the line before it, so a new frappe commit runs all the lines below it again:
+
+```dockerfile title="Today, much shorter than the real file"
+FROM ubuntu:22.04
+RUN apt-get install ...       # system
+RUN nvm install ...           # tools
+RUN bench init ... frappe     # a new commit here
+RUN bench get-app erpnext     # runs again
+RUN bench get-app acme_crm    # runs again
+```
+
+In the new pipeline, **each part is made alone**. If a part must run commands, it has its own small build. It has 2 stages: do the work, then copy only the result into an empty image. So each part is exactly one layer:
+
+```dockerfile title="Two parts: the system and the Python core"
+# System
+FROM ubuntu:22.04 AS system-build
+RUN apt-get update && apt-get install -y python3-venv \
+  && python3 -m venv /bench/env
+
+FROM scratch AS system
+COPY --from=system-build / /
+
+# Python core
+FROM system AS python-core-build
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/bin/uv
+COPY python-core.txt /
+RUN uv pip install --no-deps --python /bench/env/bin/python \
+  --prefix /out/bench/env -r /python-core.txt
+
+FROM scratch AS python-core
+COPY --from=python-core-build /out/ /
+```
+
+`FROM scratch` means an empty image. `/out` has only the new files, so the Python core layer does not contain the system again. A change in `python-core.txt` builds only the second part.
+
+The JS build of a custom app does not need our system at all, so it starts from another image:
+
+<Details summary="Dockerfile for the JS of a custom app, with a build argument">
+
+```dockerfile
+# Built JS of the app acme_crm
+FROM node:24 AS acme-crm-assets-build
+WORKDIR /work
+COPY package.json yarn.lock ./
+RUN --mount=type=secret,id=NPM_TOKEN,env=NPM_TOKEN \
+  yarn install --frozen-lockfile
+COPY src ./src
+RUN yarn build --outdir=/out/bench/apps/acme_crm/public/dist
+
+FROM scratch AS acme-crm-assets
+COPY --from=acme-crm-assets-build /out/ /
+```
+
+Only the built files go into the layer. The downloaded packages stay behind.
+
+This app needs `NPM_TOKEN` to download private packages, so its bench group sets it as a [build argument](#build-arguments). The `--mount=type=secret` line gives the value to this one command only. We searched all files of the result, and the value was not there.
+
+</Details>
+
+BuildKit does only the work that must run a command. The agent writes the other parts itself, because they are only files:
+
+| Made by | Parts |
+| --- | --- |
+| **BuildKit**, from a Dockerfile | System, Python core, tools, group packages, group Python, JS packages, JS and CSS that we build, app info |
+| **The agent**, without Docker | App code from git, published JS and CSS, deltas, the repair layer, the glue |
+
+### How the assembler works
+
+The assembler is the last step in the agent. **It does not build or copy layers. It writes a list of them.** The result is the same as with this Dockerfile:
+
+```dockerfile title="Only to show the result. We do not run this"
+FROM scratch
+COPY --from=system          / /
+COPY --from=python-core     / /
+COPY --from=acme-crm-assets / /
+COPY --from=app-code        / /
+COPY --from=glue            / /
+```
+
+The real steps are:
+
+1. **Start from the list** of the last image, without its glue. A new bench group starts from the list of the anchor.
+2. **Add the new deltas** at the end, then the new glue.
+3. **Upload each new file.** The agent registers its hash in Press, uploads it and checks that it is there. So Press knows every file in the registry.
+4. **Write the settings:** the start command, the paths and the order of the layers.
+5. **Upload the new list last**, under the name of the image. So a name never points to an image with missing layers.
+
+We built this small example for real. Version 2 changes one file of the app and deletes another one:
+
+| Layer | Size | Version 1 | Version 2 | A server with version 1 |
+| --- | --- | --- | --- | --- |
+| System | 106.5 MB | Yes | Same file | Has it |
+| Python core | 90 kB | Yes | Same file | Has it |
+| Built JS | 3.6 kB | Yes | Same file | Has it |
+| App code | 156 bytes | Yes | Same file | Has it |
+| **Delta** | 161 bytes | | **New** | **Downloads it** |
+| Glue | 222 bytes | Yes | Same file | Downloads it again |
+
+The glue did not change, but it is above the new delta. So Docker 20.10 downloads it again. This is why the glue is so small, and why a delta goes on top and not in the middle:
+
+```text title="docker pull of version 2, on Docker 20.10"
+ba3f326ee4e2: Already exists     system
+46c566374ca8: Already exists     Python core
+4607de4f996a: Already exists     built JS
+f196646f3e26: Already exists     app code
+b6286f3be08b: Pull complete      delta
+9abb5b51c0e3: Pull complete      glue
+```
+
+The assembler does not download the old layers, because the list needs only their hashes and sizes. With 4 real apps and nothing new to build, it took 0.4 s.
+
+<Details summary="What does the list look like?">
+
+Docker calls it a **manifest**. This is version 2, with 2 of its 6 layers and shorter hashes:
+
+```json
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+  "config": { "digest": "sha256:b30313f2...", "size": 654 },
+  "layers": [
+    { "digest": "sha256:ba3f326e...", "size": 106504292 },
+    { "digest": "sha256:b6286f3b...", "size": 161 }
+  ]
+}
+```
+
+`config` points to the settings file. It has a second hash for each layer, made before the compression. Docker uses it to check the files after it unpacks them.
+
+</Details>
+
+<Details summary="How does a delta delete a file?">
+
+It has an empty file with a special name. To delete `old.py`, the delta has `.wh.old.py` in the same folder. Docker then hides `old.py` in the layers below. In our example, the delta has 2 entries:
+
+```text
+bench/apps/acme_crm/app.py        the new content
+bench/apps/acme_crm/.wh.old.py    empty, hides old.py
+```
+
+</Details>
+
+<Details summary="The complete assembler of this example, in Python">
+
+This is the program that we ran. The real one also uses the records in Press, tries failed calls again and works on several files at once.
+
+```python title="assemble.py"
+"""Assemble an image from part files: no docker build, no download of a layer."""
+import gzip, hashlib, io, json, sys, tarfile, urllib.request, urllib.error
+from pathlib import Path
+
+REGISTRY = "http://localhost:5000/v2/assembler-example"
+
+
+def digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def call(method, path, data=None, kind="application/octet-stream"):
+    url = path if path.startswith("http") else REGISTRY + path
+    request = urllib.request.Request(url, data, {"Content-Type": kind}, method=method)
+    try:
+        return urllib.request.urlopen(request)
+    except urllib.error.HTTPError as error:
+        return error
+
+
+def upload(data):
+    name = digest(data)
+    if call("HEAD", f"/blobs/{name}").status == 200:
+        return "exists"
+    place = call("POST", "/blobs/uploads/").headers["Location"]
+    call("PUT", f"{place}{'&' if '?' in place else '?'}digest={name}", data)
+    assert call("HEAD", f"/blobs/{name}").status == 200
+    return "uploaded"
+
+
+def part(folder):
+    """The one layer that BuildKit wrote: its file, and the hash of its content before compression."""
+    blobs = Path(folder, "blobs/sha256")
+    read = lambda name: (blobs / name.split(":")[1]).read_bytes()
+    index = json.loads(Path(folder, "index.json").read_text())
+    manifest = json.loads(read(index["manifests"][0]["digest"]))
+    config = json.loads(read(manifest["config"]["digest"]))
+    (layer,) = manifest["layers"]
+    return read(layer["digest"]), config["rootfs"]["diff_ids"][0]
+
+
+def write(files):
+    """A layer that the agent writes itself, such as app code, a delta or the glue."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        for name, text in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text)
+            tar.addfile(info, io.BytesIO(text.encode()))
+    return gzip.compress(buffer.getvalue(), mtime=0), digest(buffer.getvalue())
+
+
+def assemble(tag, layers):
+    config = json.dumps({
+        "architecture": "amd64", "os": "linux",
+        "config": {"Env": ["PATH=/bench/env/bin:/usr/bin:/bin"], "WorkingDir": "/bench", "Cmd": ["python", "/bench/start.py"]},
+        "rootfs": {"type": "layers", "diff_ids": [diff_id for _, _, diff_id in layers]},
+    }).encode()
+    for name, data, _ in layers:
+        print(f"{name:16} {len(data)/1e6:9.4f} MB  {digest(data)[:19]}  {upload(data)}")
+    upload(config)
+    docker = "application/vnd.docker"
+    manifest = json.dumps({
+        "schemaVersion": 2, "mediaType": f"{docker}.distribution.manifest.v2+json",
+        "config": {"mediaType": f"{docker}.container.image.v1+json", "digest": digest(config), "size": len(config)},
+        "layers": [{"mediaType": f"{docker}.image.rootfs.diff.tar.gzip", "digest": digest(data), "size": len(data)} for _, data, _ in layers],
+    }, indent=2).encode()
+    print("manifest", call("PUT", f"/manifests/{tag}", manifest, f"{docker}.distribution.manifest.v2+json").status, len(manifest), "bytes")
+
+
+START = "import click, json\nprint('click', click.__version__)\nexec(open('/bench/apps/acme_crm/app.py').read())\n"
+base = [(name, *part(name)) for name in ("system", "python-core", "acme-crm-assets")]
+code = ("app code", *write({"bench/apps/acme_crm/app.py": "print('version 1')\n", "bench/apps/acme_crm/old.py": "\n"}))
+glue = ("glue", *write({"bench/sites/apps.txt": "acme_crm\n", "bench/start.py": START}))
+delta = ("delta", *write({"bench/apps/acme_crm/app.py": "print('version 2')\n", "bench/apps/acme_crm/.wh.old.py": ""}))
+print("== version 1"); assemble("v1", [*base, code, glue])
+print("== version 2"); assemble("v2", [*base, code, delta, glue])
+```
+
+</Details>
 
 ### Published JS and CSS
 
@@ -611,6 +882,10 @@ After a wait, a build can still have parts to make. Example: groups A and B both
 
 ### When something fails
 
+No finished part is lost, and a build keeps its place in the queue. An error of our system is tried again. An error in an app goes to the user at once.
+
+<Details summary="Each case">
+
 - **A build server stops answering for 2 minutes:** its builds go back to the queue and keep their old place, and its claimed parts are free again. The next server for that app continues with the finished parts.
 - **The server comes back and finishes too:** this is safe. The key is the same, and we keep the first part.
 - **An error of our system**, such as a network error: we try again, at most 3 times, with a longer wait each time and on another server.
@@ -618,6 +893,8 @@ After a wait, a build can still have parts to make. Example: groups A and B both
 - **3 system errors in a row on one server:** it gets no new builds, and we get an alert.
 - **The user stops a build:** its work stops and the slot is free. If another build waits for one of its parts, only that part is finished first, and the slot stays taken until then.
 - **A part fails and other builds wait for it:** if the error is in the app, these builds fail too and show the same error. If it is an error of our system, one of them makes the part.
+
+</Details>
 
 ### Cleanup of a build server
 
@@ -717,6 +994,10 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 
 ### What is tested
 
+The parts, the deltas and the file deletes are tested. The scheduler is simulated. The anchors and the final keys are only a design until now.
+
+<Details summary="State of each piece">
+
 | Piece | State |
 | --- | --- |
 | Parts and keys, through Press to a server | <Tag ok>Tested</Tag> |
@@ -727,28 +1008,9 @@ For the first groups, we also do a normal build and compare all files of the 2 i
 | Registry cleanup while builds run, with a lock in a test script | <Tag ok>Tested</Tag> |
 | Delete one file on S3 storage, with registry versions 2.8 and 3.1 | <Tag ok>Tested</Tag> |
 | A build argument reaches only its own step and is not in the image, in a small test | <Tag ok>Tested</Tag> |
+| The Dockerfile and assembler example on this page, on Docker 20.10 | <Tag ok>Tested</Tag> |
 | Many deltas on top of each other | <Tag warn>Simulated</Tag> |
 | Preferred server, slots and queue, with real production builds | <Tag warn>Simulated</Tag> |
 | Anchors, final keys, app order, group packages, asset rules, the build argument setting, file records in the Press database, the cleanup on the production storage, the cleanup of build servers, and the other scheduler rules | <Tag>Design</Tag> |
-
-<Details summary="What we decided about the problems in the prototype">
-
-The first prototype had these problems. The design now has an answer for each one. The code comes in the steps above.
-
-| Problem | Decision |
-| --- | --- |
-| The old "delta builds" option can build the previous commit | Remove the option, step 1 |
-| A new Node version builds all parts again | Each key has only its own inputs, and the tools are above the apps |
-| Another app can change the package list of the Python core | The core has frappe's own list. Other versions go in group Python |
-| App code comes from the disk of the build server | Read it from the commit |
-| Yarn and the Python build tools have no fixed version | Fix them, and put the versions in the key |
-| The assets of a fork can have the same key | Repository and branch are in the key and in the archive name |
-| An archive could write outside its app | Check each entry, and stop the build |
-| The builder uploads a file before Press knows its hash | The agent registers and uploads each file |
-| An image with 4 apps has 42 layers | The system and the tools are one layer each, so about 20 layers |
-| No folders for container mounts | The glue makes them |
-| A change in `supervisord.conf` is missed | The file is in the glue |
-| One registry error stops the build | Try the call again |
-| Build errors do not show in the dashboard | Show the failed step and its error, as today |
 
 </Details>
