@@ -1,0 +1,202 @@
+---
+title: VPN access for Pilot sites
+lead: Pilot gets a VPN rule for each site and path. The WireGuard gateway of Frappe Cloud carries the traffic.
+kind: Plan
+date: 2026-12-28
+status: review
+---
+
+## What you get
+
+Each site gets an access setting with one default and a list of paths that differ from it. A path covers itself and everything below it. The longest matching path wins.
+
+| Site | Default | Paths that differ | Who can open it |
+| --- | --- | --- | --- |
+| Normal site, as today | Public | None | Everyone |
+| Site fully behind the VPN | VPN | None | Only VPN devices |
+| Private ERP with a public shop | VPN | `/shop` and `/assets` are public | The shop for everyone, the rest for VPN devices |
+| Public website with a private Desk | Public | `/desk`, `/app`, `/api`, `/private` and `/backups` need the VPN | The website for everyone, Desk and data for VPN devices |
+
+In the last row, `/api` must also need the VPN. A rule on `/desk` alone hides the screen, but `/api` still serves the same data. If the website calls an API method, add that method as a public path.
+
+## What exists today
+
+Frappe Cloud regions can have a WireGuard gateway, and Central manages the devices of each team.[^1] A device can open SSH to a server through it. It cannot open a site through it. On a server behind the regional proxy, Pilot's nginx accepts site traffic only from that proxy.[^2]
+
+Pilot also has IP rules, but they apply to every site of a bench. They cannot name a site or a path.
+
+So the missing parts are a rule for each site, and a way for VPN traffic to reach a site with its device address.
+
+## The setting
+
+The site keeps its rule in `site_config.json`, next to its domains and route:
+
+```json title="site_config.json"
+{
+  "access": {
+    "default": "vpn",
+    "paths": [
+      { "path": "/shop", "access": "public" },
+      { "path": "/assets", "access": "public" }
+    ]
+  }
+}
+```
+
+The server keeps the list of VPN networks. An address in this list counts as a VPN device:
+
+```toml title="common_config.toml"
+[vpn]
+networks = ["10.8.0.0/24", "203.0.113.7/32"]
+```
+
+On Frappe Cloud, nobody types this list. Pilot asks the domain provider with a new command, `vpn-networks`, in the same way as it asks for `proxy-servers` today. The list then holds only the device range of the team that owns the server.
+
+These rules must stay true:
+
+- A site with a VPN rule is closed to everyone when the network list is empty or cannot be read. It never becomes public by accident.
+- Pilot refuses `0.0.0.0/0`, `::/0` and any network that contains a proxy server.
+- The certificate path is always public, and no rule can close it.
+- A rename, a restore and a clone keep the access rule. A clone of a private site must not start as public.
+
+## How nginx decides
+
+nginx finds the real client address first, as it does today. Then it makes one decision before it serves any file or calls Frappe.
+
+<Walkthrough>
+
+```mermaid
+flowchart LR
+  request[Request] --> address[Real client address]
+  address --> acme{Certificate path?}
+  acme -->|yes| serve[Serve]:::ok
+  acme -->|no| vpn{VPN network?}
+  vpn -->|yes| serve
+  vpn -->|no| path{Public path?}
+  path -->|yes| serve
+  path -->|no| refuse[403 page]:::bad
+```
+
+<Step show="request address" title="Find the client">The address comes from the trusted proxy, not from a header that the client sends.</Step>
+<Step show="address acme serve" title="Certificate check">A request below /.well-known/acme-challenge/ always passes.</Step>
+<Step show="acme vpn serve" title="VPN device">An address in the VPN networks opens every path.</Step>
+<Step show="vpn path serve" title="Public path">Other clients open only the public paths.</Step>
+<Step show="path refuse" title="Refuse">The page says that this site needs the VPN.</Step>
+
+</Walkthrough>
+
+The rule covers Frappe pages, `/api`, `/files`, `/assets`, `/socket.io` and `/_pilot`. The extra hostnames that Central gives a site have their own nginx block today, so for a site with a VPN rule they only redirect to the main domain. IP rules still apply, so a blocked address stays blocked on the VPN.
+
+## Certificates stay public
+
+`/.well-known/acme-challenge/` is open to everyone, on HTTP and on HTTPS, on every site. Let's Encrypt starts the check on port 80, follows redirects to HTTPS, and does not publish the addresses it checks from.[^3] An address list for it is not possible.
+
+| Domain | Who holds the certificate | What the regional proxy must do |
+| --- | --- | --- |
+| A name of the region, such as `erp.<region domain>` | The proxy, with a wildcard certificate | Nothing changes |
+| A custom domain, such as `erp.example.com` | The server | Send the certificate check to the server from any client. It does this today[^4] |
+| A site on your own server | The server | There is no regional proxy |
+
+One change is necessary in Pilot. The HTTP block of a site has this path today, but the HTTPS block does not, so Pilot adds it there.
+
+Only this folder is always open. It holds short-lived text files and never reaches Frappe. Other names below `/.well-known/`, such as the OAuth ones, follow the rule of the site. You can add them as public paths.
+
+## How VPN traffic reaches the site
+
+### On Frappe Cloud
+
+The device sends only the traffic for the regional proxy through the tunnel. The gateway passes it to the proxy together with the device address. From there, the request takes the normal path.
+
+```mermaid caption="The dashed path is a visitor without the VPN."
+flowchart LR
+  device[VPN device]:::info --> gateway[WireGuard gateway]:::ok
+  gateway --> proxy[Regional proxy]
+  visitor[Visitor] -.-> proxy
+  proxy --> nginx[Pilot nginx, access rule]:::ok
+  nginx --> site[Site]
+```
+
+The site name, DNS and the certificate stay the same with and without the VPN. A sleeping server still wakes on a request. If the tunnel is off, the same address shows the 403 page.
+
+### On your own server
+
+Pilot does not install a VPN there. It accepts any VPN that shows a known client address. This agrees with the earlier decision to keep third-party tunnels out of Pilot.[^5]
+
+| Your VPN | What to add to the networks | What else is necessary |
+| --- | --- | --- |
+| Office VPN with a fixed public address | That address | The VPN must carry the traffic to the server |
+| WireGuard or Tailscale on the same server | The VPN range | VPN devices must reach the site through the tunnel: send all traffic through it, or use a DNS server that gives the VPN address |
+
+### The other option
+
+The gateway could send devices straight to the private address of the server, with its own DNS server. This needs more parts: a DNS server in each region and a certificate on the server for each site name. The private addresses are IPv6 only, and Chrome does not look up IPv6 addresses on a network without IPv6 internet.[^6] This plan does not use it.
+
+## What the test showed
+
+The test used a real WireGuard tunnel between two network namespaces, with HAProxy as the gateway and the proxy, and nginx with the rule above. The site had 2 public paths, `/shop` and `/api/method/hook`. A small test server took the place of Frappe.
+
+| Request | Without VPN | With VPN |
+| --- | --- | --- |
+| `/` and `/desk` | <Tag ok>403</Tag> | <Tag ok>Opens</Tag> |
+| `/shop/cart` | <Tag ok>Opens</Tag> | Not tested |
+| `/shopadmin` | <Tag ok>403</Tag> | Not tested |
+| `/.well-known/acme-challenge/t` | <Tag ok>Opens</Tag> | <Tag ok>Opens</Tag> |
+| `/desk/../api/method/hook` | <Tag ok>403</Tag> | Not tested |
+| A false device address in `X-Forwarded-For` | <Tag ok>403</Tag> | Not tested |
+| `/api/method/hook` with another method in `cmd` | <Tag bad>Opens</Tag> | Not tested |
+
+The tunnel worked for IPv4 and IPv6, and nginx saw the same device address for both. The Atlas gateway and proxy were not part of the test.
+
+## Risks
+
+<Note tone="bad" title="A public path can open the full API">
+Frappe reads a `cmd` value from the query or the body, and runs that method before it looks at the path. So one public path that reaches Frappe lets a visitor call any API method. Login and permissions still apply, but the VPN does not.
+</Note>
+
+nginx cannot read the body, so the fix belongs in Frappe. Pilot marks each request that came in through a public path with a header, and Frappe refuses `cmd` on it. VPN users keep `cmd`, because the report export in Desk still uses it. A site that is fully behind the VPN does not have this problem.
+
+| Risk | What we do |
+| --- | --- |
+| Webhooks, payment callbacks, OAuth and the mobile app stop on a private site | The screen lists common paths to open before you save |
+| A PDF loads images from the site's own public URL, and the server is not a VPN device | Test printing on a private site before release. This is not tested yet |
+| nginx and Frappe read a path such as `/a/../b` in different ways | Refuse such paths from visitors without the VPN |
+| Someone locks the team out | Admin stays outside this rule, so you can always change it |
+| The proxy gets a new address that is not in the device file | The device gets the 403 page until it has a new file. It fails closed |
+
+## Build order
+
+1. **Mockup.** Add an **Access** part to the site settings and **VPN networks** to Security, with a check that shows "You are on the VPN" or "You are not". Get the layout approved.
+2. **Pilot, full site.** Add the networks, the site rule, the nginx decision, the HTTPS certificate path and the 403 page. A site can be public or fully behind the VPN. This step is enough for an office VPN with a fixed address.
+3. **Frappe.** Refuse `cmd` on requests with the public path header.
+4. **Pilot, paths.** Add the path list. Show it only when the installed Frappe has step 3.
+5. **Atlas.** Give each device an IPv4 address, send proxy traffic from the gateway to the proxy with the device address, and accept it on a private port of the proxy.
+6. **Central.** Add the proxy addresses to the device file and give Pilot the device range of the team. Existing devices need a new file.
+
+Steps 2 to 4 and steps 5 to 6 do not wait for each other.
+
+<Details summary="Names and places in Pilot">
+
+| Change | Kind | Job |
+| --- | --- | --- |
+| `SiteAccess` in `pilot/config/site_access.py` | Setting | Hold and check the default and the paths |
+| `VpnConfig` in `pilot/config/vpn.py` | Setting | Hold and check the VPN networks of the server |
+| `site.access` in `pilot/core/site/access.py` | Service | Read and save the rule, then write nginx again |
+| `DomainRouteProvider.vpn_networks()` | Service | Ask the provider for the device range |
+| `bench.conf.template` | nginx | Decide each request |
+| `GET` and `PUT /api/v1/sites/<name>/access` | API | Read and change the rule |
+| `access` in `PublicConfig.PROTECTED_KEYS` | Setting | Stop changes through the general site config screen |
+
+</Details>
+
+## Open questions
+
+- **Is a fixed list of proxy addresses possible for each region?** The device file holds them. If the list changes often, use a shared address. The Atlas team decides.
+- **Does each team device open every private site of the team?** This plan says yes. Limits for each person or device can come later. The Pilot team decides.
+- **Must Admin also go behind the VPN?** This plan says no for the first version, because of the lockout risk. The Pilot team decides.
+
+[^1]: [WireGuard gateway](https://github.com/frappe/atlas/blob/6665456/docs/networking/wireguard-gateway.md) in the Atlas docs.
+[^2]: [bench.conf.template](https://github.com/frappe/pilot/blob/d52cc5bf6/pilot/managers/nginx/templates/bench.conf.template) refuses clients that are not the proxy.
+[^3]: Let's Encrypt, [challenge types](https://letsencrypt.org/docs/challenge-types/) and [FAQ](https://letsencrypt.org/docs/faq/).
+[^4]: [OpenResty routes](https://github.com/frappe/atlas/blob/6665456/docs/networking/http-proxy/openresty.md) in the Atlas docs, "Custom-domain traffic".
+[^5]: [Pull request #224](https://github.com/frappe/pilot/pull/224), Cloudflare Tunnel.
+[^6]: Chromium, [host_resolver_manager.cc](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/net/dns/host_resolver_manager.cc). It removes the `AAAA` query when its IPv6 check fails.
