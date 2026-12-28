@@ -1,0 +1,334 @@
+---
+title: VPN access through the regional proxy
+lead: Run DNS on each WireGuard gateway. Keep site traffic on the regional proxy and preserve the device IPv6.
+kind: Plan
+date: 2026-12-28
+status: review
+---
+
+## The route to build
+
+Each gateway serves private Domain Name System (DNS) answers to its own VPN devices. Central supplies the tenant's names. Atlas supplies the private IPv6 addresses of the regional proxies. A DNS answer selects a proxy. The proxy's existing route selects the site VM.
+
+<Walkthrough>
+
+```mermaid caption="The web request follows the existing proxy path. DNS changes the destination of the first connection."
+flowchart LR
+  device[Device]:::info --> gateway[WG gateway]
+  gateway --> proxy[Proxy]
+  proxy --> pilot[Pilot]
+  pilot --> site[Site]
+```
+
+<Step show="device gateway proxy pilot site" title="The complete route">Every site request passes through the regional proxy before Pilot nginx.</Step>
+<Step show="device gateway" title="Enter the VPN">The device keeps its assigned fdac IPv6 as the source.</Step>
+<Step show="gateway proxy" title="Reach the proxy">The gateway routes the packet without source address translation.</Step>
+<Step show="proxy pilot" title="Use the existing route">The proxy passes the client address in HTTP headers or PROXY protocol v2.</Step>
+<Step show="pilot site" title="Reach the site">Pilot gives Frappe the verified device IPv6 in X-Forwarded-For.</Step>
+
+</Walkthrough>
+
+The result is the device's VPN IPv6, such as `fdac:1:2:0:2a::9`. The TCP peer of the Frappe process remains Pilot nginx. Frappe reads the client address from the forwarding header.[^frappe]
+
+## Keep each owner clear
+
+Central sends domain changes to any ready gateway through its existing authenticated API. The gateway cluster replicates the changes. Each DNS server answers from local state. A DNS query does not call Central.
+
+| Owner | Source of truth | Proposed responsibility |
+| --- | --- | --- |
+| Central | Teams, servers, sites and domain assignments | Publish the complete domain set for each tenant in each region. |
+| Atlas | Proxy VMs and gateway configuration | Publish explicit proxy addresses and configure their VPN return routes. |
+| Gateway control daemon | Replicated peer and DNS state | Validate updates and generate the local resolver configuration. |
+| Local DNS process | A derived configuration file and a bounded public cache | Answer private names and forward other questions. |
+| Regional proxy | Existing site and custom-domain routes | Select the backend and enforce the VPN tenant boundary. |
+| Pilot | Existing origin configuration | Accept the trusted proxy and pass its verified client address. |
+
+Store each fact once at its owner. The resolver file is a generated view of replicated gateway state, not a second editable database.
+
+## DNS on each gateway
+
+Listen on the gateway's existing WireGuard address, for example `fdac:1:2::1`, on UDP and TCP port 53. Accept only valid device sources from this node. Derive the tenant from the verified source address. A private answer contains the eligible regional proxy addresses, never a site VM address.
+
+| Question | Proposed answer |
+| --- | --- |
+| `AAAA` for a name in this tenant's list | Private IPv6 addresses of eligible proxies. |
+| `A`, `HTTPS` or `SVCB` for that name | Empty successful answer with negative-cache data. Do not return a public alternative. |
+| Other record types | Resolve publicly where appropriate. Preserve mail and verification records. |
+| Unrelated names | Use the bounded public cache, then an upstream resolver. |
+| A listed private name with no eligible proxy | Return `SERVFAIL`. Do not silently switch it to the public route. |
+| An unknown or invalid device source | Refuse the query. |
+
+Match exact names after case and trailing-dot normalization. Exclude gateway endpoints, proxy control names and other infrastructure names. Do not override the complete regional zone with a wildcard.
+
+Corridor supplies the useful model: a small Go process, atomic configuration reload, last-valid configuration, UDP and TCP, a public cache, and upstream DNS over HTTPS. Its current executable is IPv4-only and has one global name table.[^corridor]
+
+<Details summary="Resolver package, cache and readiness details">
+
+Use a separate DNS process on each gateway. Base its protocol and upstream behavior on Corridor's existing resolver. Add IPv6 records, several proxy addresses per answer, and tenant-scoped name lookup. Do not copy Corridor's Frappe app, hub firewall or Desk entrance.
+
+Corridor's DNS source is `package main`, so Atlas cannot import it as a library. The recommended reuse boundary is a small shared Go resolver package with separate Corridor and Atlas command adapters. Agree that package boundary before implementation. A second full copy of the resolver would create two maintenance paths.
+
+Use the existing 60-second local TTL as an initial proposal. This value is from Corridor's code, not a measured Atlas requirement. Keep public responses in their own cache. Check the current private table before that cache. A newly private name must not reuse an earlier public cache entry.
+
+Return unsigned local answers with the authenticated-data flag clear. Public DNSSEC signatures do not authenticate substituted private records. Clients that validate DNSSEC independently need a separate compatibility check.
+
+Validate the complete generated file before replacement. A bad reload keeps the last valid file. On startup, rebuild the file from the durable cluster snapshot before DNS becomes ready. Expose resolver readiness separately from the existing WireGuard readiness check. A DNS fault must not make the cluster forget that a node still serves its existing peers.
+
+The first version needs plain DNS inside WireGuard. A browser with a manually selected external secure DNS provider can bypass it. Corridor's Firefox canary helps with default behavior, but it cannot override an explicit browser setting.
+
+</Details>
+
+## Central updates one cluster
+
+Add a tenant-scoped replacement operation to the existing gateway service. Central calls one regional address. The cluster handles forwarding to its leader, replication and persistence.[^cluster]
+
+```http title="Proposed control operation"
+PUT /v1/dns/tenants/42
+Authorization: Bearer <regional service token>
+Content-Type: application/json
+
+{"domains":["erp.example.com","my-site.par-1.example.com"]}
+```
+
+An empty list clears that tenant's overrides. Add a read operation for reconciliation. Extend the existing gateway token and scope allowlist with `dns:read` and `dns:update`. Keep the regional audience and existing peer permissions.[^central-client]
+
+Send a complete tenant list after a relevant database commit. Rebuild it from current records under one tenant-and-region job lock. A periodic reconciliation repairs missed work and retries the same desired list after an uncertain response. Never hold a database row lock during the remote call.
+
+Central must collect active custom domains, site names, and the generated site and Pilot names of eligible VMs. `Site Domain` alone is incomplete. Central generates some names from the VM address without a route row.[^names]
+
+<Details summary="Replicated state and safe update semantics">
+
+Use a new state kind named `dns`. Store one key per tenant, for example `state["dns"]["42"] = {"domains": [...]}`. Implement replacement of one tenant as an `update` mutation on that key. Do not replace the complete regional DNS map for each tenant change.
+
+The shared snapshot store already persists keyed state. Reuse it. The current `PeerState.prepare()` assumes every update is a peer update, and `PeerState.apply()` refuses other kinds. Add a `GatewayState` dispatcher. Keep peer placement in `PeerState`. Route DNS mutations to a separate `DNSState` owner.[^state]
+
+Normalize, deduplicate and validate domains before the mutation. Check the tenant range and region. Reserve infrastructure names. Central remains responsible for domain ownership. The API must accept no arbitrary DNS targets from Central. Atlas supplies the proxy targets.
+
+After a successful local apply, publish one complete resolver view. After restart or snapshot installation, regenerate it. Test recovery between file replacement and snapshot persistence. A new node must restore both peers and DNS before it reports DNS ready.
+
+Use one per-tenant job lock for event updates and the periodic job. Read the domain set only after acquiring it. Do not capture a stale list in an enqueued task. If a name moves between tenants, remove its old override before adding its new one. The temporary gap uses public resolution and never grants private access to the old tenant.
+
+Keep the configured service identity restricted to the regional service. The current token grants only peer scopes. Adding an API route without changing the token and gateway scope allowlist would return an authorization error.
+
+</Details>
+
+## Open only the required network paths
+
+The gateway filter currently requires equal device and destination tenants in both directions. Regional proxies are privileged tenant-0 VMs. A request and its reply therefore need explicit exceptions.[^filter]
+
+| Path | Proposed rule |
+| --- | --- |
+| Device to its gateway DNS address | Permit UDP and TCP destination port 53 for valid local peers. |
+| Device to a regional proxy | Permit TCP destination ports 80 and 443 to explicit proxy IPv6 addresses. |
+| Proxy to device | Permit the matching return path from those addresses and web source ports. |
+| Required ICMPv6 errors | Preserve path-MTU error handling for permitted flows. Validate the quoted flow before an exception. |
+| Device to other infrastructure | Keep the existing denial. Do not permit the tenant-0 subnet. |
+| Device to its own VM | Keep the existing tenant rule and opt-in behavior. |
+| Proxy return route | Enable `wireguard_gateway_access` on every eligible proxy VM. |
+
+The proxy firewall already admits TCP ports 80 and 443 from IPv6 sources. The existing Metal and WG Mesh path can supply the return routes. It also checks that a destination VM has a route back to a foreign source before delivery.[^routes]
+
+For this web path, the proxy needs the VPN return routes. The Pilot VM receives its connection from the proxy and needs no VPN opt-in for that connection.
+
+Keep the client source unchanged. Use no source address translation. Test packets with IPv6 extension headers, large responses and path-MTU errors before deployment.
+
+<Details summary="Atlas configuration and client route lifecycle">
+
+Extend `GatewayConfiguration` with the exact active proxy addresses. Derive each address from its Proxy Server VM using the existing mesh address helper. Use the same set for DNS answers, the gateway allowlist, and returned client routes. Do not obtain these private addresses from public DNS.
+
+Publish proxy membership changes when a proxy becomes ready or leaves service. Add the existing periodic configuration reconciliation as a repair path. Install the new filter set atomically. Prepare proxy return routes before a proxy becomes eligible for VPN DNS.
+
+The gateway already assigns `fdac:<region>:<node>::1` to `wg0`. It already routes its device prefix to that interface. DNS replies from that local address do not need another mesh service VM.
+
+The first implementation can use explicit proxy `/128` client routes. WireGuard profiles are static. A new proxy address does not appear on a device until the user refreshes its profile. Retain a reachable old proxy during that transition. A stable virtual address or reserved service subnet can remove that operational limit later, but each needs a separate network design.
+
+</Details>
+
+## Preserve identity and tenant isolation
+
+For regional site HTTPS, the proxy already terminates TLS and forwards HTTP to Pilot. For custom-domain HTTPS, it already forwards TLS with PROXY protocol v2. Both paths can carry the VPN IPv6. Pilot needs no new HTTPS entrance or certificate path.[^proxy]
+
+Overwrite incoming forwarding headers at the regional HTTP edge. The current configuration appends incoming `X-Forwarded-For`, while Frappe trusts its first value. Cover plain HTTP, regional HTTPS and Socket.IO. Keep custom TLS on its existing verified PROXY path.[^headers]
+
+Before the proxy selects a VM backend, compare a VPN source's tenant with the backend tenant. Apply this to stored site routes, generated routes, plain HTTP and custom-domain SNI. DNS filtering alone cannot enforce it because a caller can supply another Host or SNI name.
+
+<Note tone="warn" title="Use a separate abuse key for each VPN device">
+The current proxy groups IPv6 clients by `/64`. VPN devices of tenant 42 and tenant 43 can share `fdac:1:2::/64`. One device can therefore cause a block for another tenant. Use the full verified IPv6 for VPN devices. Keep the public IPv6 policy.[^abuse]
+</Note>
+
+<Details summary="Headers, Pilot trust and abuse-key compatibility">
+
+At the regional HTTP edge, use the verified address after the local PROXY header is processed:
+
+```nginx
+proxy_set_header X-Real-IP       $remote_addr;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+Pilot already accepts replacement addresses only from known proxy sources. Its custom TLS path uses the verified PROXY address. Keep the normal proxy identity on the connection between the proxy and Pilot. The site's network peer cannot remain the device after a reverse proxy creates a new connection.
+
+If Pilot grants access by VPN range, configure this tenant's `/80` for each gateway node. For tenant 42 on node 2, the range is `fdac:1:2:0:2a::/80`. Do not treat every address in `fdac::/16` as this tenant's device.[^pilot]
+
+Change `abuse.get_client_key()` and the control daemon's `is_client_key()` together. The current validator accepts IPv4 addresses and one IPv6 `/64` format only. Accept a canonical full VPN IPv6 key. Update block APIs, persisted state handling and tests as one compatible change. Preserve existing public keys. Review any stored broad VPN-prefix blocks during rollout.
+
+Use the same verified source for the tenant check, abuse key, access log and forwarded header. Keep existing lifecycle redirects and public traffic behavior. A tenant mismatch must not reach another tenant's VM.
+
+</Details>
+
+## Deliver complete device profiles
+
+The gateway already returns `mtu = 1320`. Central drops it before the browser builds a file. Central's current file also has no DNS line.[^profiles]
+
+```ini title="Example of the added profile settings"
+[Interface]
+Address = fdac:1:2:0:2a::9/128
+DNS = fdac:1:2::1
+MTU = 1320
+
+[Peer]
+AllowedIPs = fdaa:1:0:2a::/64, fdaa:1::10/128, fdac:1:2::1/128
+```
+
+Keep the existing key, endpoint and keepalive lines. The example proxy address is illustrative. The gateway must return the real eligible addresses.
+
+Add optional `dns` settings to the gateway response. Preserve and return its existing MTU. Add `dns` and `mtu` fields to Central's device record, API models and browser types. Follow its existing newline-list pattern for stored addresses. Refresh existing records from the gateway, then let users download and import a complete profile.
+
+<Details summary="Stored data and backward compatibility">
+
+These are proposed scalar additions to the existing device record. They need schema synchronization and a resumable backfill job. Queue remote refresh after migration, outside the migration transaction. Keep older API clients valid. Missing new values must not emit an invalid profile line.
+
+```mermaid caption="The only proposed database additions are DNS and MTU on the existing Central device record."
+erDiagram
+  TEAM ||--o{ WIREGUARD_DEVICE : owns
+  REGION ||--o{ WIREGUARD_DEVICE : serves
+  WIREGUARD_DEVICE {
+    string name PK
+    string team FK
+    string region FK
+    string address
+    text allowed_ips
+    text dns "new, optional"
+    int mtu "new, optional"
+  }
+```
+
+Extend `get_gateway_fields()`, `DEVICE_FIELDS`, the create and list responses, and `buildConfig()`. The current restore operation already refreshes stored peer settings, but a normal profile refresh must not replace the regional peer table.
+
+Publish DNS in a profile only after its node has a ready resolver and its proxy routes work. Old imported profiles do not change automatically. Show a clear refresh instruction through the existing configuration workflow.
+
+</Details>
+
+## Implementation map
+
+The names below define the proposed code boundaries. They are not implemented. No new Atlas site registry or second route map is needed.
+
+| Area | Proposed symbol or entry point | One job |
+| --- | --- | --- |
+| Gateway control | `GatewayState` | Dispatch peer and DNS state mutations. |
+| Gateway DNS state | `DNSState` | Validate tenant sets and publish the local view. |
+| Gateway API | `PUT` and `GET /v1/dns/tenants/{tenant_id}` | Replace or read one tenant's names. |
+| Gateway profile | `PeerSettings`, `PeerState.get_credentials()` | Return DNS, MTU and proxy routes. |
+| Atlas service configuration | `GatewayConfiguration` | Supply explicit proxy targets and apply filter changes. |
+| Atlas proxy lifecycle | `ProxyServer` and `ProxyProvisioner` | Prepare return routes and publish membership changes. |
+| DNS process | Shared Go core with an Atlas adapter | Answer from local tenant and proxy state. |
+| Central domain sync | A tenant-and-region sync job | Rebuild names after commit and reconcile periodically. |
+| Central client | `WireGuardGatewayClient` and `mint_wireguard_token()` | Call DNS operations with the required scopes. |
+| Central profile | `get_gateway_fields()`, API types and `buildConfig()` | Store and emit complete device settings. |
+| Proxy data plane | HTTP routers, SNI router and header configuration | Enforce tenant ownership and forward the verified address. |
+| Proxy abuse control | Lua key generation and Python validation | Isolate VPN device limits and blocks. |
+
+Use the existing generated gateway client and OpenAPI workflow when the contract changes. Add readiness and logs that identify failed DNS publication, upstream failure and a missing proxy target. Do not log device keys or tokens.
+
+## Build and verify in this order
+
+Prove the existing data path before the DNS work. This isolates a route failure from a resolver failure.
+
+1. Permit one proxy address in both gateway filter directions. Enable that proxy's VPN return routes.
+2. Use a development VPN device and a forced hostname-to-proxy mapping. Verify regional and custom HTTPS through Pilot.
+3. Add the proxy tenant checks, verified forwarding headers and VPN abuse keys. Prove rejection of forged headers and another tenant's backend.
+4. Add replicated DNS state and the local resolver. Prove UDP, TCP, restart and missed-update recovery.
+5. Add Central domain publication, schema additions and profile refresh. Include generated names and domain moves.
+6. Deploy the backend before issuing DNS-enabled profiles. Refresh one test device, then expand within the approved environment.
+
+<Details summary="Acceptance checks and rollback">
+
+| Check | Required result |
+| --- | --- |
+| Same tenant, regional hostname | Valid TLS. Proxy and Pilot logs show the device IPv6. Frappe reports that same address. |
+| Same tenant, custom hostname | Existing origin certificate works through PROXY v2. Frappe reports the device IPv6. |
+| HTTP and Socket.IO | Correct redirects and upgrades. No alternate path loses the verified address. |
+| Forged forwarding headers | They cannot replace the device IPv6 at Frappe. |
+| Another tenant's Host or SNI | No connection reaches that tenant's backend through the private VPN path. |
+| Device to other tenant-0 addresses or ports | The gateway filter rejects it. |
+| DNS over UDP and TCP | Both return the correct private AAAA set. Wrong-node and unknown sources are refused. |
+| Public A or HTTPS alternatives | An overridden name has no public address escape in those answers. |
+| New private name after a public lookup | The old public cache cannot override the private table. |
+| Restart and new cluster member | Durable state restores without WireGuard peer reassignment. |
+| DNS update after peer operations | DNS and peer state remain independent. |
+| Two VPN tenants with one `/64` | A block or throttle for one device does not affect the other. |
+| Generated names, rename and domain move | Central publishes the complete current set and removes stale overrides. |
+| Old profile and refreshed profile | Direct VM access remains valid. The refreshed file includes working DNS, routes and MTU. |
+| Large response and PMTU | Packets complete without a silent tunnel stall. |
+| VPN disconnected | Existing public access and certificates continue to work. |
+
+Use focused gateway and shared-cluster tests for state recovery. Use proxy integration tests for tenant checks, headers, PROXY v2 and abuse keys. Use Corridor resolver tests for the shared DNS core. Run Central's focused device and domain tests in its declared test environment.
+
+Rollback must account for profiles already on devices. Stop issuing DNS-enabled profiles first. Keep a working resolver and proxy route while users replace them. Remove private overrides only after deciding whether public fallback is acceptable for those sites. Do not stop the only DNS service while installed profiles still point to it.
+
+</Details>
+
+## Scope and review evidence
+
+This is a source-based design for Atlas engineers. It covers normal browser access to a site's existing hostname through the VPN and proxy. It does not make unmanaged browser DNS settings obey the VPN. For protected pages, enforce VPN access at Pilot as well as private DNS.
+
+All domain names, IP addresses and tenant numbers in examples are illustrative.
+
+The source review confirmed the existing transport and the required changes. A local address check reproduced the abuse-prefix collision. No end-to-end VPN request or infrastructure change was performed.
+
+The remaining implementation decision is the shared Go resolver package boundary. The recommended ownership split is in the DNS section. Confirm it before code changes across Corridor and Atlas.
+
+<Details summary="Source review, checked commits and evidence">
+
+| Repository | Checked commit |
+| --- | --- |
+| Atlas | `de3965202eafbd927543d93a68adab3e911a49fc` |
+| Central | `0a123705dccde2c77a7121011fa74e50312da4c0` |
+| Corridor | `f53e47f599a33e21c05c56a309798dc0bf2163eb` |
+| Pilot | `bdeeda4c8fe4bf0cd0b01da2705f527e54c14316` |
+| Frappe | `3b6840c14156d5bb3e889a56934ce9e2b97a37a1` |
+
+The evidence check computed these two different device addresses:
+
+```text
+Tenant 42: fdac:1:2:0:2a::9  -> fdac:1:2::/64
+Tenant 43: fdac:1:2:0:2b::9  -> fdac:1:2::/64
+
+The current control validator rejects a full IPv6 abuse key.
+```
+
+The check used local address arithmetic and the current validator function. It did not send traffic.
+
+</Details>
+
+[^frappe]: [Frappe client address selection](https://github.com/frappe/frappe/blob/3b6840c14156d5bb3e889a56934ce9e2b97a37a1/frappe/auth.py#L75-L91).
+[^corridor]: [Configuration accepts IPv4 only](https://github.com/frappe/corridor/blob/f53e47f599a33e21c05c56a309798dc0bf2163eb/dns/configuration.go#L35-L56), [local answers and TTL](https://github.com/frappe/corridor/blob/f53e47f599a33e21c05c56a309798dc0bf2163eb/dns/resolver.go#L12-L85), and [listeners](https://github.com/frappe/corridor/blob/f53e47f599a33e21c05c56a309798dc0bf2163eb/dns/main.go#L43-L67).
+[^cluster]: [Cluster mutation and replication](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/control-cluster/atlas_control/cluster.py#L135-L179) and [keyed persistence](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/control-cluster/atlas_control/store.py#L101-L145).
+[^central-client]: [Existing gateway client](https://github.com/frappe/central/blob/0a123705dccde2c77a7121011fa74e50312da4c0/central/integrations/wireguard.py#L20-L60) and [current token scopes](https://github.com/frappe/central/blob/0a123705dccde2c77a7121011fa74e50312da4c0/central/sso.py#L40-L42).
+[^names]: [Stored name collection](https://github.com/frappe/central/blob/0a123705dccde2c77a7121011fa74e50312da4c0/central/infrastructure/doctype/site/site.py#L694-L705), [generated names](https://github.com/frappe/central/blob/0a123705dccde2c77a7121011fa74e50312da4c0/central/infrastructure/doctype/region/atlas_connection.py#L34-L60), and [domain route application](https://github.com/frappe/central/blob/0a123705dccde2c77a7121011fa74e50312da4c0/central/infrastructure/doctype/site_domain/site_domain.py#L189-L227).
+[^state]: [Peer-only prepare and apply](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/wg-gateway/daemon/gatewayd/peers.py#L63-L109) and [gateway API scopes](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/wg-gateway/daemon/gatewayd/main.py#L15-L31).
+[^filter]: [Both gateway filter directions](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/wg-gateway/bpf/gateway.c#L9-L58) and [tenant-0 proxy provisioning](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/atlas/service/doctype/proxy_server/proxy_server.py#L102-L123).
+[^routes]: [Proxy firewall](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/atlas/service/doctype/proxy_server/proxy_server.py#L27-L38), [Metal return-route application](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/metal/internal/vm/gateway_routes.go#L49-L63), and [WG Mesh foreign-source delivery](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/wg-mesh/bpf/wireguard.h#L169-L182).
+[^proxy]: [HTTPS and PROXY protocol paths](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/http-proxy/nginx/nginx.conf#L173-L219) and [stream listener](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/http-proxy/nginx/nginx.conf#L280-L294).
+[^headers]: [Current HTTP forwarding headers](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/http-proxy/nginx/nginx.conf#L154-L166) and [Pilot application headers](https://github.com/frappe/pilot/blob/bdeeda4c8fe4bf0cd0b01da2705f527e54c14316/pilot/managers/nginx/templates/bench.conf.template#L390-L399).
+[^abuse]: [Lua IPv6 key](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/http-proxy/nginx/lua/http/abuse.lua#L37-L50) and [control validator](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/http-proxy/control/proxy_control/abuse.py#L175-L185).
+[^pilot]: [Trusted proxy and VPN checks](https://github.com/frappe/pilot/blob/bdeeda4c8fe4bf0cd0b01da2705f527e54c14316/pilot/managers/nginx/templates/bench.conf.template#L267-L291) and [VPN network settings](https://github.com/frappe/pilot/blob/bdeeda4c8fe4bf0cd0b01da2705f527e54c14316/pilot/config/vpn.py#L30-L88).
+[^profiles]: [Gateway credentials and MTU](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/services/wg-gateway/daemon/gatewayd/peers.py#L190-L207), [Central's stored subset](https://github.com/frappe/central/blob/0a123705dccde2c77a7121011fa74e50312da4c0/central/infrastructure/doctype/wireguard_device/wireguard_device.py#L103-L111), and [browser file builder](https://github.com/frappe/central/blob/0a123705dccde2c77a7121011fa74e50312da4c0/dashboard/src/lib/wireguard.ts#L31-L46).
+
+<Sources>
+
+- Source review: 28 December 2026. This artifact contains a proposal, not a deployed configuration.
+- [Atlas gateway handbook](https://github.com/frappe/atlas/blob/de3965202eafbd927543d93a68adab3e911a49fc/docs/networking/wireguard-gateway.md).
+- [nginx verified address handling](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
+- [WireGuard profile DNS and route behavior](https://man7.org/linux/man-pages/man8/wg-quick.8.html).
+
+</Sources>
