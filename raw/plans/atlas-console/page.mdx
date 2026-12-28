@@ -45,6 +45,17 @@ sequenceDiagram
 
 After a `metald` restart, the bridge connects again for up to 60 seconds, as today.
 
+### When Atlas fails over
+
+DRBD can move the Atlas VM to another host.[^5] The console needs no new address, because the bridge always connects out:
+
+- The bridge is on the replicated disk and starts with the Atlas VM. It keeps its mesh address and certificate, so the firewall of the console VM does not change.
+- `atlas-console` checks the bridge connection every 5 seconds. A new bridge connection with the Atlas certificate replaces the old one at once.
+- `atlas-console.<wildcard>` points to the console VM, not to Atlas, so its DNS record stays the same.
+- Open consoles close, and the user opens a new one. Until the bridge is back, the page says that the console is not available.
+
+Keep the console VM off the 3 hosts of the Atlas cluster when possible. DRBD does not copy it, so one lost host must not stop both.
+
 ## What a break-in gives
 
 An attacker who controls the public service sees and types into the consoles that users have open at that time. The attacker gets no key and cannot open the console of any other VM.
@@ -89,12 +100,12 @@ The VM must not get the mesh privilege of other service VMs. The limits are firs
 ## Build order
 
 1. Prove the network path on development: Atlas reaches the VM, and the VM cannot open a connection to the mesh. Get and renew a test certificate.
-2. Build both programs, and fuzz every message that the bridge reads.
+2. Build both programs, and fuzz every message that the bridge reads. Stop the active Atlas host, and check that a new console opens after the failover.
 3. Atlas adds an optional `console_url` next to the current `token`. Use it in Desk first, then in Central.
 4. Get an outside security test.
 5. Close public access to Atlas, then delete the 2 current socket.io bridges.
 
-Before step 5, Central must call the Atlas API over the VPN, and hosts must download files from the internal address.
+Before step 5, Central must call the Atlas API over the VPN, and hosts must download files from the internal address. The failover job writes the public address of the active host to `atlas.<wildcard>` today, so it must then write the address that VPN clients use.
 
 ## Other options
 
@@ -114,3 +125,4 @@ Before step 5, Central must call the Atlas API over the VPN, and hosts must down
 [^2]: [OSV database](https://osv.dev/list?q=github.com%2Fcoder%2Fwebsocket&ecosystem=Go), checked on 2026-12-28.
 [^3]: Let's Encrypt, [challenge types](https://letsencrypt.org/docs/challenge-types/), and [autocert](https://pkg.go.dev/golang.org/x/crypto/acme/autocert).
 [^4]: xterm.js, [issue 4445](https://github.com/xtermjs/xterm.js/issues/4445), still open.
+[^5]: [Atlas VM cluster](https://github.com/frappe/atlas/blob/6665456/docs/region/atlas-vm-cluster.md) in the Atlas docs.
