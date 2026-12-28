@@ -1,6 +1,6 @@
 ---
 title: A public VM console with no Atlas keys
-lead: A small public Go service passes the console through. It holds no Atlas or Metal key, and Metal does not change.
+lead: A small Go service on the Atlas VM takes over public port 443. It holds no Atlas key, and Metal does not change.
 kind: Plan
 date: 2026-12-28
 status: review
@@ -8,14 +8,14 @@ status: review
 
 ## The problem
 
-Atlas moves behind a VPN, but customers open the VM console on Atlas itself, over socket.io.[^1] A public service that connects to the hosts would need a key for every host, so one break-in would open every VM. This plan keeps that key private.
+Atlas moves behind a VPN, but customers open the VM console on Atlas itself, over socket.io.[^1] The console must stay public without the rest of Atlas. The program that opens consoles needs a certificate that controls every host, so the public program must not have it.
 
 ## How it works
 
-There are 2 small Go programs:
+Two small Go programs run on the Atlas VM, each as its own user:
 
-- **`atlas-console.<wildcard>`** is public and has its own VM. It only passes messages.
-- **The bridge** is private, on the Atlas VM. It makes every decision, and it connects **out** to the public service.
+- **`atlas-console`** is public. It serves the page and passes messages. It holds no Atlas or Metal key.
+- **The bridge** is private. It checks tickets and opens consoles. It listens only on a Unix socket, a local file that only `atlas-console` can open.
 
 <Walkthrough>
 
@@ -25,7 +25,6 @@ sequenceDiagram
   participant C as atlas-console
   participant A as Atlas and bridge
   participant H as Metal host
-  A->>C: Connect out and wait
   B->>A: Open console, through Central
   A-->>B: Link with a ticket
   B->>C: Send the ticket
@@ -35,40 +34,41 @@ sequenceDiagram
   H-->>B: Console, through both programs
 ```
 
-<Step show="1" title="Wait">The bridge connects out over the private mesh, so Atlas opens no public port.</Step>
-<Step show="2 3" title="Link">Atlas checks access and makes the same ticket as today: random, for one VM, valid once and for 30 seconds.</Step>
-<Step show="4 5" title="Pass on">The page sends the ticket in its first message, never in a request URL.</Step>
-<Step show="6" title="Check">The bridge reads and deletes the ticket in one Redis step.</Step>
-<Step show="7 8" title="Open">The bridge opens the console on the current Metal API. Bytes flow both ways.</Step>
+<Step show="1 2" title="Link">Atlas checks access and makes the same ticket as today: random, for one VM, valid once and for 30 seconds.</Step>
+<Step show="3 4" title="Pass on">The page sends the ticket in its first message, never in a request URL.</Step>
+<Step show="5" title="Check">The bridge reads and deletes the ticket in one Redis step.</Step>
+<Step show="6 7" title="Open">The bridge opens the console on the current Metal API. Bytes flow both ways.</Step>
 
 </Walkthrough>
 
 After a `metald` restart, the bridge connects again for up to 60 seconds, as today.
 
+### Port 443
+
+Today the host forwards its public ports 80 and 443 to nginx in the Atlas VM. The change is one forward: public 443 goes to port 8443 in the VM, where `atlas-console` listens, and public 80 closes. nginx keeps Atlas, Pilot and the Warpgate page on port 443 of the VM, but only the VPN and the mesh reach it.
+
 ### When Atlas fails over
 
-DRBD can move the Atlas VM to another host.[^5] The console needs no new address, because the bridge always connects out:
+DRBD can move the Atlas VM to another host.[^2] Both programs and the certificate are on the replicated disk, so they start there with Atlas. Each host of the cluster has the same port forward.
 
-- The bridge is on the replicated disk and starts with the Atlas VM. It keeps its mesh address and certificate, so the firewall of the console VM does not change.
-- `atlas-console` checks the bridge connection every 5 seconds. A new bridge connection with the Atlas certificate replaces the old one at once.
-- `atlas-console.<wildcard>` points to the console VM, not to Atlas, so its DNS record stays the same.
-- Open consoles close, and the user opens a new one. Until the bridge is back, the page says that the console is not available.
+The public address changes, so DNS must follow. The failover job already updates `atlas.<wildcard>` when the Atlas VM starts. It must also point `atlas-console.<wildcard>` to the public address of the new active host. The record lives for 180 seconds, so some browsers can use the old address for that time.
 
-Keep the console VM off the 3 hosts of the Atlas cluster when possible. DRBD does not copy it, so one lost host must not stop both.
+Open consoles close, and the user opens a new one.
 
 ## What a break-in gives
 
-An attacker who controls the public service sees and types into the consoles that users have open at that time. The attacker gets no key and cannot open the console of any other VM.
+An attacker who controls `atlas-console` controls the open consoles, and each console that a user opens until the attacker is out. The attacker gets no key and cannot open the console of any other VM.
 
 <Note tone="warn" title="What remains">
-No public service is safe from every attack. A console is often a root shell, so an attacker can leave a backdoor in those VMs. After a break-in, treat them as compromised, and replace the service VM and its name.
+No public service is safe from every attack. This one runs next to Atlas, so an attacker who also breaks the Linux kernel gets Atlas. An open console is often a root shell, so treat those VMs as compromised after a break-in.
 </Note>
 
-The attacker can also send bad messages to the bridge, which can use the Atlas certificate. So the bridge is the part to keep smallest:
+These rules keep the 2 programs apart:
 
-- It accepts only a ticket, input, resize, output confirmation and close, each with a size limit.
+- `atlas-console` cannot connect to Redis, MariaDB, Warpgate, the mesh or the private network. A firewall rule for its user allows new connections only to DNS and public HTTPS, for the certificate.
+- It sees a read-only system, cannot see the bench files, and has no extra rights.
+- The bridge accepts only a ticket, input, resize, output confirmation and close, each with a size limit.
 - A message never names a VM or a host. Those come only from the ticket record.
-- It has no listening port, runs as its own user, and can read only the Metal client certificate and console tickets.
 
 ## What it is built with
 
@@ -77,11 +77,11 @@ The best framework here is no framework. The Go standard library is enough for 3
 | Part | Choice | Why |
 | --- | --- | --- |
 | HTTP and TLS | Go `net/http` | TLS 1.3 and HTTP/1.1 only. HTTP/2 had many denial-of-service bugs, and we do not need it. |
-| WebSocket | `coder/websocket` | `metald` already uses it. OSV lists no known bug.[^2] |
-| Certificate | Go `autocert` | Needs only port 443, and keeps the regional wildcard key off this VM.[^3] |
+| WebSocket | `coder/websocket` | `metald` already uses it. OSV lists no known bug.[^3] |
+| Certificate | Go `autocert` | Needs only public port 443, and keeps the regional wildcard key away from this program.[^4] |
 | Terminal | xterm.js, inside the binary | Atlas already uses it. No CDN and no add-ons. |
 
-`autocert` needs 3 settings: allow only our name, keep `acme-tls/1` in the ALPN list, and store certificates on disk.
+`autocert` needs 4 settings: accept the terms of the certificate authority, allow only our name, keep `acme-tls/1` in the ALPN list, and store certificates on disk.
 
 ## How it is protected
 
@@ -89,40 +89,40 @@ The best framework here is no framework. The Go standard library is enough for 3
 | --- | --- |
 | Guess or reuse a ticket | 256 random characters, valid once and for 30 seconds. |
 | Another website opens the socket | Exact `Origin` check, no empty `Origin`, and no cookies. |
-| Script in the page | Scripts only from this service, and no frames. xterm.js needs inline styles.[^4] |
-| A fake bridge | A separate mesh listener that accepts only the Atlas client certificate. |
+| Script in the page | Scripts only from this service, and no frames. xterm.js needs inline styles.[^5] |
 | Slow or many connections | 5 seconds to send a ticket, 20 waiting connections for each address, 8 sessions for each VM. A viewer that does not confirm 256 KB of output in 10 seconds is disconnected. |
-| A move from the VM to other systems | The host firewall, outside the VM, allows in only TCP 443 and the bridge. It allows out only DNS, time and public HTTPS. |
+| Use up the Atlas VM | Fixed memory, CPU and process limits for each program. |
 | A known bug in a dependency | `govulncheck` on each build and each day. |
 
-The VM must not get the mesh privilege of other service VMs. The limits are first values to test. They do not stop a flood that fills the link, but the service has its own address, so we can drop it and keep Atlas up.
+The limits are first values to test. They do not stop a flood that fills the network link of the host. Atlas uses the same link, so the provider must stop such a flood.
 
 ## Build order
 
-1. Prove the network path on development: Atlas reaches the VM, and the VM cannot open a connection to the mesh. Get and renew a test certificate.
-2. Build both programs, and fuzz every message that the bridge reads. Stop the active Atlas host, and check that a new console opens after the failover.
-3. Atlas adds an optional `console_url` next to the current `token`. Use it in Desk first, then in Central.
-4. Get an outside security test.
-5. Close public access to Atlas, then delete the 2 current socket.io bridges.
+1. Build both programs, and fuzz every message that the bridge reads.
+2. On development, add a public 443 forward and a DNS name, and get a test certificate. Prove that the user of `atlas-console` cannot reach Redis, MariaDB, the mesh or a host.
+3. Add `atlas-console` to the DNS records of the failover job. Stop the active Atlas host, and check that a new console opens.
+4. Atlas adds an optional `console_url` next to the current `token`. Use it in Desk first, then in Central.
+5. Get an outside security test.
+6. Move public 443 to `atlas-console` in production, then delete the 2 current socket.io bridges.
 
-Before step 5, Central must call the Atlas API over the VPN, and hosts must download files from the internal address. The failover job writes the public address of the active host to `atlas.<wildcard>` today, so it must then write the address that VPN clients use.
+Before step 6, Central and operators must reach Atlas over the VPN, and hosts must download files from the internal address. The failover job must then write the VPN address to `atlas.<wildcard>` and `atlas-pilot.<wildcard>`, and the public address only to `atlas-console.<wildcard>`.
 
 ## Other options
 
 | Option | Why not |
 | --- | --- |
 | Expose only `/socket.io` | The Frappe realtime server stays public. |
-| Hosts dial out, not Atlas | Keeps bad messages away from Atlas, but needs new `metald` code on every host. |
-| Run the public program on the Atlas VM | nginx already uses port 443 there, and a break-in is next to Atlas. |
-| Use the regional HTTP proxy | One more system sees the console, and it shares floods with customer sites. |
+| One program, not two | Simpler, but one bug then gives the certificate for every host. |
+| Behind nginx on the Atlas VM | nginx stays public and holds the wildcard key. |
+| Its own VM | A kernel bug then does not reach Atlas, but it is one more VM to run and place. |
 
 ## Open questions
 
 - **When does a session end?** Proposal: after 30 minutes with no traffic, or 12 hours in total. There is no limit today. The Atlas team decides.
-- **Is one VM for each region enough?** Proposal: yes. If it is down, customers have no web console, and operators still have SSH. The Atlas team decides.
+- **Is it OK that Warpgate needs the VPN?** Its name follows Atlas, and each SSH login needs its web page. So operators need the VPN for both, and public port 2223 can close. The Atlas team decides.
 
 [^1]: [Console guide](https://github.com/frappe/atlas/blob/6665456/docs/compute/console.md) in the Atlas docs.
-[^2]: [OSV database](https://osv.dev/list?q=github.com%2Fcoder%2Fwebsocket&ecosystem=Go), checked on 2026-12-28.
-[^3]: Let's Encrypt, [challenge types](https://letsencrypt.org/docs/challenge-types/), and [autocert](https://pkg.go.dev/golang.org/x/crypto/acme/autocert).
-[^4]: xterm.js, [issue 4445](https://github.com/xtermjs/xterm.js/issues/4445), still open.
-[^5]: [Atlas VM cluster](https://github.com/frappe/atlas/blob/6665456/docs/region/atlas-vm-cluster.md) in the Atlas docs.
+[^2]: [Atlas VM cluster](https://github.com/frappe/atlas/blob/6665456/docs/region/atlas-vm-cluster.md) in the Atlas docs.
+[^3]: [OSV database](https://osv.dev/list?q=github.com%2Fcoder%2Fwebsocket&ecosystem=Go), checked on 2026-12-28.
+[^4]: Let's Encrypt, [challenge types](https://letsencrypt.org/docs/challenge-types/), and [autocert](https://pkg.go.dev/golang.org/x/crypto/acme/autocert).
+[^5]: xterm.js, [issue 4445](https://github.com/xtermjs/xterm.js/issues/4445), still open.
