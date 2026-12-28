@@ -1,0 +1,94 @@
+---
+title: Open Frappe sites over the VPN
+lead: Allow local network access for the site. It takes about 1 minute in Chrome or Firefox and needs no admin password.
+kind: Guide
+date: 2026-12-29
+---
+
+## Do you need this?
+
+Over the VPN, a site such as `gameplan.frappe.io` has a private address. Chrome and Firefox check each site that connects to private addresses, and this check can block a part of the site.
+
+Follow this guide only if you see one of these signs on the VPN:
+
+| Browser | Sign |
+| --- | --- |
+| Chrome | The browser asks for access to devices on your local network, or live updates are slow |
+| Firefox | Pages load slowly, and the Network tab of the developer tools shows red `NS_ERROR` rows |
+
+If the site works well, change nothing.
+
+## Chrome and Chromium
+
+**If Chrome asks:** click **Allow**. You are done.
+
+**If you clicked Block before,** or no question appears:
+
+1. Connect to the VPN and open the site, such as `gameplan.frappe.io`.
+2. Click the icon at the left end of the address bar.
+3. Click **Site settings**. A new tab opens.
+4. Find **Local network access**. Some versions call it **Local network**.
+5. Change it to **Allow**.
+6. Go back to the site and reload the page.
+
+Chrome saves this for one site at a time. Do the same steps for each other site that needs it.
+
+## Firefox
+
+Firefox has a list of sites that skip the check. One entry covers all `frappe.io` sites.
+
+1. Open a new tab, type `about:config` in the address bar and press Enter.
+2. Click **Accept the Risk and Continue**.
+3. Copy this name into the search box:
+
+```text title="Setting name"
+network.lna.skip-domains
+```
+
+4. Click the pencil button (**Edit**) on the row with this name.
+5. Copy this value into the box, then click the tick button (**Save**):
+
+```text title="Value"
+*.frappe.io
+```
+
+6. Close all Firefox windows, then open Firefox again.
+
+If the box already has a value, keep it. Add a comma and then `*.frappe.io`.
+
+<Note tone="warn" title="No dot at the end">
+Do not add a dot after the name or the value. Firefox then saves a different setting that does nothing.
+</Note>
+
+If you use more than one Firefox profile, do these steps in the profile that you use for work.
+
+## Check that it works
+
+1. Connect to the VPN and open the site again.
+2. **Chrome:** open **Site settings** again. Local network access must show **Allow**.
+3. **Firefox:** open `about:config` and search for `skip-domains`. The row must show your value.
+4. Use the site for a few minutes. Pages must load without long waits.
+
+## Is it safe?
+
+The check protects devices on your network, such as your router, from websites. When you allow a site, that site can connect to these devices without a new question.
+
+- Allow only sites that you trust.
+- Do not turn off the whole check, such as with `network.lna.enabled` in Firefox.
+
+To undo the change, set the permission back to **Ask** in Chrome. In Firefox, click the **Reset** button on the row.
+
+## Problems
+
+| Problem | Try this |
+| --- | --- |
+| The site does not open at all | Check that the VPN is connected. This guide does not fix the connection. |
+| The Chrome setting is locked | Your company manages it. Ask your administrator. |
+| Firefox does not show the setting | Update Firefox. Older versions do not have this check. |
+| Chrome still shows an error for a short time | A network change, such as new Wi-Fi or a Docker container that starts, also drops connections. Reload the page. |
+
+<Sources>
+- [Mozilla: local network permissions in Firefox](https://support.mozilla.org/en-US/kb/control-personal-device-local-network-permissions-firefox)
+- [Mozilla: the LocalNetworkAccess policy, for administrators](https://firefox-admin-docs.mozilla.org/reference/policies/localnetworkaccess/)
+- [Draft standard: Local Network Access](https://wicg.github.io/local-network-access)
+</Sources>
