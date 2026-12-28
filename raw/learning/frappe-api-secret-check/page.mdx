@@ -1,0 +1,159 @@
+---
+title: Check a Frappe API secret and its date
+lead: Compare a user's API secret with a real value or a backup, and read the time when it was generated.
+kind: Guide
+date: 2026-12-29
+links:
+  - label: password.py in Frappe
+    href: https://github.com/frappe/frappe/blob/3b6840c14156d5bb3e889a56934ce9e2b97a37a1/frappe/utils/password.py
+---
+
+## Where Frappe keeps the secret
+
+Frappe encrypts the API secret and keeps it in the `__Auth` table. Each user has at most one `api_secret` row. A new secret overwrites the old one, so the live database has only the current secret.
+
+The `password` column of that row holds a *Fernet token*. The token has these parts, in this order:[^1]
+
+| Part | Size | Use it to |
+| --- | --- | --- |
+| Version | 1 byte | |
+| Timestamp | 8 bytes | Find when the secret was saved |
+| Random value (IV) | 16 bytes | |
+| Encrypted secret | 16 bytes or more | Compare the secret, after you decrypt it |
+| Signature (HMAC) | 32 bytes | |
+
+The timestamp is not encrypted, so you can read it without a key. To compare the secret, you need the `encryption_key` from `site_config.json`.
+
+<Note tone="warn" title="Do not compare the encrypted values">
+The random value changes on each save. The same secret then gives a different token. If two tokens are equal, the secret is the same. If they are different, decrypt both to be sure.
+</Note>
+
+## 1. Check against a real value
+
+Use this when you have a secret and want to know if it is the current one. Open `bench --site <site> console` and run:
+
+```python title="Is this the current secret?"
+import hmac
+from getpass import getpass
+from frappe.utils.password import get_decrypted_password
+
+user = "user@example.com"
+stored = get_decrypted_password("User", user, "api_secret")
+print(hmac.compare_digest(getpass("Secret: ").encode(), stored.encode()))
+```
+
+`True` means that the value is the current secret. `getpass` keeps the secret off the screen and out of the console history. Frappe makes the same comparison when it checks an API request.[^2]
+
+## 2. Check against a backup
+
+Use this to find out if the secret changed after a backup.
+
+1. Get the old token from the database backup. If the backup is encrypted, decrypt it first.
+
+   ```sh
+   zcat database.sql.gz | grep -o "'User','user@example.com','api_secret','[^']*'"
+   ```
+
+2. Copy the last value, which starts with `gAAAA`. Find the `encryption_key` in the site config that was in use when the backup was made.
+
+3. Run this in the same console, after the code above:
+
+   ```python title="Is the backup secret the current one?"
+   from frappe.utils.password import decrypt
+
+   old_token = getpass("Token from the backup: ")
+   old_key = getpass("Old encryption_key, or Enter for the current key: ")
+   old = decrypt(old_token, encryption_key=old_key)
+   print(hmac.compare_digest(old.encode(), stored.encode()))
+   ```
+
+`True` means that the secret is the same. `False` means that it changed after the backup.
+
+## 3. Check with only the `__Auth` table
+
+Use this when you have a copy of the table but no working Frappe site. What you can check depends on what else you have:
+
+| You have | You can check |
+| --- | --- |
+| The table | The date and time of each secret, with the SQL in section 4 |
+| Two copies of the table | If the tokens are equal, the secret did not change |
+| The table and the `encryption_key` | If a secret is the one in the table |
+
+First, get the token of the user:
+
+```sql
+SELECT password FROM `__Auth` WHERE doctype = 'User' AND fieldname = 'api_secret' AND encrypted = 1 AND name = 'user@example.com';
+```
+
+Then run this in plain Python. It needs only the `cryptography` package, not Frappe:
+
+```python title="Check a token without Frappe"
+import hmac
+from datetime import datetime
+from getpass import getpass
+from cryptography.fernet import Fernet
+
+token = getpass("Token from __Auth: ").encode()
+fernet = Fernet(getpass("encryption_key: ").encode())
+secret = getpass("Secret to check: ").encode()
+
+print("Same secret:", hmac.compare_digest(secret, fernet.decrypt(token)))
+print("Generated at:", datetime.fromtimestamp(fernet.extract_timestamp(token)))
+```
+
+If the key is wrong, `decrypt` stops with `InvalidToken`.
+
+## 4. Find the date and time
+
+SQL is the fastest way. It needs no key and does not show the secret. Open `bench --site <site> mariadb` and paste this as one line:
+
+```sql title="When was the secret generated?"
+SELECT name, FROM_UNIXTIME(CONV(HEX(SUBSTR(FROM_BASE64(REPLACE(REPLACE(password, '-', '+'), '_', '/')), 2, 8)), 16, 10)) AS secret_generated_at FROM `__Auth` WHERE doctype = 'User' AND fieldname = 'api_secret' AND encrypted = 1 AND name = 'user@example.com';
+```
+
+Remove the last condition to list all users. For a token from a backup, remove `name,` from the query, put the token in quotes in place of `password`, and end the query before ``FROM `__Auth` ``.
+
+On a working site, a new `bench --site <site> console` gives the same time:
+
+```python title="The same check in Python"
+from datetime import datetime
+from cryptography.fernet import Fernet
+from frappe.utils.password import get_encryption_key
+
+token = frappe.db.sql(
+    "select password from `__Auth` where doctype='User' and fieldname='api_secret' and name=%s", "user@example.com"
+)[0][0]
+print(datetime.fromtimestamp(Fernet(get_encryption_key()).extract_timestamp(token.encode())))
+```
+
+SQL shows the time in the time zone of the database session. Python shows it in the time zone of the server.
+
+### What changes the time
+
+I tested this on a development site with a temporary user:
+
+| Action | Time in the token | New field change in the Version log |
+| --- | --- | --- |
+| Generate keys the first time | Set to that time | `api_key`, `api_secret` |
+| Save the user with a new first name | No change | `first_name`, `full_name` |
+| Generate keys again | Changed to the new time | None |
+
+## Limits
+
+- **Only the latest time:** the time of an older secret is only in a backup.
+- **Not the Version log:** it misses a second generation, because it compares `***************` with `***************`.
+- **Not `modified`:** any save of the user changes it.
+- **Not who did it:** the token does not store the person who generated the secret. The `owner` of the Version record shows it, but only for the first generation.
+- **A save counts too:** code that saves the same secret again also gives the token a new time.
+
+## Problems
+
+| What you see | Cause and fix |
+| --- | --- |
+| SQL error 1064 near `__Auth` | The paste removed the line breaks and joined two words. Paste the query as one line. |
+| SQL gives no rows | The user has no API secret, or the user ID is wrong. |
+| `Password not found` | The same cause, in the console. |
+| `Encryption key is invalid!` | The token was encrypted with another key. Use the `encryption_key` from the time of the backup. |
+
+[^1]: [Fernet specification, token format](https://github.com/fernet/spec/blob/master/Spec.md).
+[^2]: [`validate_api_key_secret` in auth.py](https://github.com/frappe/frappe/blob/3b6840c14156d5bb3e889a56934ce9e2b97a37a1/frappe/auth.py#L766-L783).
