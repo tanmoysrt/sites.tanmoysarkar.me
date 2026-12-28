@@ -1,0 +1,182 @@
+---
+title: A public VM console with no Atlas keys
+lead: A small Go service joins browser and host. It holds no Atlas or Metal key, and the host checks each ticket.
+kind: Plan
+date: 2026-12-28
+status: review
+---
+
+## The problem
+
+Atlas moves behind a VPN. Customers open a VM console in the browser, and today that page and its socket.io connection are on Atlas itself.[^1] So one small feature keeps the whole Atlas app public.
+
+The obvious fix is a public service that connects to the hosts. That service needs a credential that opens consoles on every host. If someone breaks into it, they get a console on every VM. This plan removes that credential.
+
+## The design
+
+`atlas-console.<wildcard>` is one Go program on its own small VM. It has one job: join a browser and a host that belong to the same ticket. Both connect to it. It never connects to a host, a VM or Atlas.
+
+<Walkthrough>
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as Atlas, behind the VPN
+  participant H as Metal host
+  participant C as atlas-console
+  B->>A: Open console, through Central
+  A->>H: Expect a viewer, with the ticket hash
+  H->>C: Connect out and register the hash
+  A-->>B: Console link with the ticket
+  B->>C: Send the ticket
+  C->>H: Pass the ticket to the waiting host
+  H->>H: Check the ticket and use it up
+  H-->>B: Console, through atlas-console
+```
+
+<Step show="1" title="Ask">Central checks the member. Atlas checks access to the VM, as today.</Step>
+<Step show="2" title="Prepare">Atlas makes a random 256-bit ticket. It sends only the SHA-256 hash to the host, on the current mutual TLS API.</Step>
+<Step show="3" title="Dial out">The host connects to atlas-console over the private mesh and waits there for 30 seconds.</Step>
+<Step show="4" title="Link">The ticket is after the # in the link, so the browser does not put it in a request.</Step>
+<Step show="5 6" title="Pass on">The page sends the ticket as its first WebSocket message. The service finds the host that waits for its hash.</Step>
+<Step show="7" title="Check on the host">The host compares the hash, the VM, the mode and the time, then deletes the ticket. A second use fails.</Step>
+<Step show="8" title="Open">Only now does the host start the console. The service passes the bytes both ways.</Step>
+
+</Walkthrough>
+
+The host makes the decision, not the public service. The service only keeps the waiting hashes in memory. It has no database, no Redis, no user accounts and no cookies.
+
+## Why the host dials out
+
+A host can already open TCP to a service VM, so the hosts open no new port. In the other direction, the mesh drops a normal connection attempt from a VM to a host.[^2] That check looks only at packet flags, so a firewall outside the VM tracks each connection and allows only replies.
+
+| If someone controls | They get | They do not get |
+| --- | --- | --- |
+| A used or old link | Nothing | A console |
+| A fresh link, before the user opens it | That one session | Other sessions or VMs |
+| The atlas-console VM | Sessions that users have open, or open while the attacker is inside | A credential for Atlas or the hosts, or the console of a VM that nobody opened |
+
+<Note tone="warn" title="What remains">
+No public service is safe from every attack. An attacker inside this one can type into live root shells and leave a backdoor in those VMs. After a break-in, treat those VMs as compromised, and replace the VM of the service and its name, because a browser can keep a bad page.
+</Note>
+
+## What it is built with
+
+The best framework here is no framework. The Go standard library has the server, TLS and routing for 3 routes: the page, its files and the WebSocket.
+
+| Part | Choice | Why |
+| --- | --- | --- |
+| HTTP and TLS | Go `net/http` and `crypto/tls` | Maintained by the Go team. Allow only TLS 1.3 and HTTP/1.1. HTTP/2 is off, because WebSockets do not need it here and it had many denial-of-service bugs. |
+| WebSocket | `coder/websocket` | `metald` already uses it. It has no entry in the OSV database.[^3] |
+| Certificate | `autocert` from the Go team | Gets and renews one certificate, for this name only. The regional wildcard key stays off this VM. |
+| Terminal | xterm.js, built into the binary | Atlas already uses it. No CDN and no add-ons for links or the clipboard. |
+
+`autocert` proves the name on port 443, so port 80 stays closed.[^4] By default it renews when one third of the lifetime remains, so the shorter Let's Encrypt lifetimes of 2027 and 2028 need no change.[^5] OSV lists one bug for it, on Windows only.
+
+Three settings matter. `HostWhitelist` allows only our name, or strangers can use up the certificate limits. The ALPN list keeps `acme-tls/1` next to `http/1.1`, or renewal fails. The certificate cache is the one folder that the service can write.
+
+CertMagic has more features, such as a renewal time that the certificate authority suggests, but it needs 8 direct modules outside the Go project. We need one name on one server, so `autocert` is enough.
+
+### The VM
+
+It is a tenant-0 VM **without** the privilege that other service VMs have, so the mesh keeps it and customer VMs apart. Without a firewall, it can still reach Atlas and other service VMs. So the firewall is a required part of the design:
+
+| Direction | Allowed |
+| --- | --- |
+| In, from the internet | TCP 443 |
+| In, from the mesh | The host listener, from host addresses only |
+| Out | DNS, time, and HTTPS on public IPv4, for certificates and updates |
+| Out, to the mesh | Nothing. Replies to the hosts still work. |
+
+The host enforces this firewall outside the VM, so root inside the VM cannot change it. The VM has no public SSH. Operators reach it through its host, and security updates install on their own.
+
+## How each attack is stopped
+
+| Attack | Defense |
+| --- | --- |
+| Guess a ticket | 256 random bits, valid for 30 seconds. |
+| Use a ticket twice | The host checks and deletes it in one locked step. |
+| A stolen service says that a user came | The host starts nothing without the ticket, and the service has only its hash. |
+| Read a ticket from logs | It is never in a request URL. The service does not log tickets, hashes or terminal text. |
+| Another website opens the socket | The service itself checks that `Origin` is exactly `https://atlas-console.<wildcard>`, and refuses an empty one. There are no cookies to steal. |
+| Script in the page | The content policy allows scripts only from this service. Terminal output goes only to xterm.js, never to HTML. |
+| Page inside another site | `frame-ancestors 'none'`. |
+| A fake host | Hosts use a second listener on the mesh address, with its own routes and TLS settings. It needs a host certificate from the regional authority. |
+| Many or slow connections | Hard limits and deadlines, below. |
+| A bug in the Go program | It runs as its own user on a read-only system, and can write only the certificate cache. |
+| A bug in a dependency | `govulncheck` on each build and each day, with a new release after a finding. |
+
+xterm.js still needs `'unsafe-inline'` for styles.[^6] The policy allows it for styles only, never for scripts.
+
+## Limits
+
+A public service must refuse work early. These are the first values to test, not measured ones.
+
+| Limit | Value |
+| --- | --- |
+| Request headers | 8 KB, within 5 seconds |
+| First message with the ticket | 256 bytes, within 5 seconds |
+| Input message after the match | 64 KB, as today |
+| Connections with no ticket yet | 1,000 in total, 20 for each IPv4 address or IPv6 `/64` |
+| Waiting tickets | 1,000 in total, 100 for each host |
+| Open sessions | 2,000 in total, 200 for each host, 8 for each VM |
+| New tickets | 10 each minute for each VM, checked by Atlas |
+| Slow viewer | The page confirms the output that xterm.js has shown. After 256 KB without a confirmation, that viewer waits. After 10 seconds, it is disconnected. |
+| Session with no traffic | Closed after 30 minutes |
+| Longest session | 12 hours |
+
+Limits do not stop a flood that fills the network link. The service has its own public address, so we can drop that address at the provider and keep Atlas and customer sites up.
+
+## What changes elsewhere
+
+- **Metal** gets one action: expect a viewer. It uses the current console code on an outgoing connection.
+- **Atlas** calls that action, then adds an optional `console_url` to its console-token answer. The current `token` field stays.
+- **Central** opens `console_url` when it is present.
+
+### A Metal restart
+
+A `metald` restart must not end a session, as today. The service keeps the browser waiting for up to 60 seconds, and the host connects again with a resume key:
+
+- The resume key is a new random value from the host. It works only on the mesh listener, never for a browser.
+- It belongs to one host certificate, one session and the original end time.
+- It works once, and only while the host side is absent. The host then makes a new key in the same step.
+- The host saves it with the end time, in a file that only root can read. The host itself refuses a late resume and ends the session on time.
+
+## Rollout
+
+1. Prove the path on development: a host connects to an unprivileged tenant-0 VM, and that VM cannot open a mesh connection to any host, VM or Atlas. Get and renew a test certificate with port 80 closed.
+2. Build the service and the Metal action. Fuzz the messages, test the ticket and resume rules, and run the race detector.
+3. Upgrade `metald` on every host. An old host returns 404 for the new action, and Atlas then uses the current console.
+4. Create the VM, and use `console_url` in Desk first, then in Central.
+5. Get an outside security test of the running service.
+6. Close public access to Atlas, then delete the 2 current bridges and the socket.io page.
+
+Atlas can go private only when Central calls its API over the VPN and hosts download files from the internal address.
+
+## Other options
+
+| Option | Why not |
+| --- | --- |
+| Expose only `/socket.io` of Atlas | Fast, but the Frappe realtime server stays public. |
+| A public service that connects to the hosts | It needs a credential that every host accepts for consoles. A break-in opens every VM. |
+| Run it on the Atlas VM | nginx already uses port 443 there, and a break-in is next to Atlas. |
+| Put it behind the regional HTTP proxy | One more system sees the console text, and it shares floods with customer sites. |
+| Encrypt from the browser to the host | The service then sees no text, but only if the page comes from another place, such as Central. It is a good later step, with more code. |
+| A full access product | Many more features than joining 2 connections, so more to attack. |
+
+## Open questions
+
+- **Are 30 minutes and 12 hours correct?** There is no session limit in the current bridge. The Atlas team decides.
+- **Is one VM for each region enough?** If it is down, customers have no web console, and operators still use SSH. The waiting hashes are in memory, so a second VM needs its own name. The Atlas team decides.
+
+[^1]: [Console guide](https://github.com/frappe/atlas/blob/6665456/docs/compute/console.md) in the Atlas docs.
+[^2]: [WG Mesh, VM hook rules](https://github.com/frappe/atlas/blob/6665456/docs/networking/wg-mesh/index.md#vm-hook-rules).
+[^3]: [OSV database](https://osv.dev/list?q=github.com%2Fcoder%2Fwebsocket&ecosystem=Go), checked on 2026-12-28.
+[^4]: Let's Encrypt, [challenge types](https://letsencrypt.org/docs/challenge-types/), TLS-ALPN-01.
+[^5]: [autocert](https://pkg.go.dev/golang.org/x/crypto/acme/autocert), `RenewBefore`, read in v0.60.0. Let's Encrypt, [from 90 to 45 days](https://letsencrypt.org/2025/12/02/from-90-to-45.html).
+[^6]: xterm.js, [issue 4445](https://github.com/xtermjs/xterm.js/issues/4445), still open.
+
+<Sources>
+- OWASP, [WebSocket security cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
+- xterm.js, [security guide](https://xtermjs.org/docs/guides/security/)
+</Sources>
