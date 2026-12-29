@@ -1,0 +1,247 @@
+---
+title: How Press runs on Python 3.14 and Frappe 17
+lead: Ansible now runs as its own process, and the Python of each server picks the Ansible version that manages it.
+kind: PR explain
+date: 2026-12-30
+status: review
+---
+
+## The first blocker: Ansible
+
+Press imported Ansible 2.10 as a Python library, so both had to use the same Python. That Ansible does not start on Python 3.14, and it cannot manage Ubuntu 24.04 or 26.04.
+
+<Columns>
+<Card title="Before">
+- One Ansible inside the Press process
+- Two patched functions inside Ansible, to follow long tasks
+- A new Python for Press or for a server breaks it
+</Card>
+<Card title="After" tone="ok">
+- Three Ansible versions, each with its own Python
+- One small plugin sends the events to Press
+- Press and the servers can change their Python alone
+</Card>
+</Columns>
+
+A newer Ansible alone does not solve it. Each version supports only a range of Python versions on the server, and no version covers 18.04 to 26.04.
+
+## The server picks the Ansible
+
+**Press asks the server for its Python version, and takes the newest Ansible that still supports it.** Press keeps the answer for 24 hours.
+
+<Walkthrough>
+
+```mermaid
+flowchart LR
+  u18[Ubuntu 18.04] --> p36[Python 3.6]
+  u20[Ubuntu 20.04] --> p38[Python 3.8]
+  u22[Ubuntu 22.04] --> p310[Python 3.10]
+  u24[Ubuntu 24.04] --> p312[Python 3.12]
+  u26[Ubuntu 26.04] --> p314[Python 3.14]
+  p36 --> a9[Ansible 9]:::ok
+  p38 --> a12[Ansible 12]:::ok
+  p310 --> a15[Ansible 15]:::ok
+  p312 --> a15
+  p314 --> a15
+```
+
+<Step show="u18 p36 a9" title="18.04" value="Python 3.6">Below 3.8, so only Ansible 9 can manage it.</Step>
+<Step show="u20 p38 a12" title="20.04" value="Python 3.8">Ansible 15 needs 3.9 on the server, so Ansible 12 takes it.</Step>
+<Step show="u22 p310 a15" title="22.04" value="Python 3.10">From 3.9, the newest Ansible takes the server.</Step>
+<Step show="u24 p312 a15" title="24.04" value="Python 3.12">The same Ansible, with no extra code.</Step>
+<Step show="u26 p314 a15" title="26.04" value="Python 3.14">The same Ansible again.</Step>
+
+</Walkthrough>
+
+The rule is one small table in `press/ansible/inventory.py`. A later Ubuntu works without a change while Ansible 15 supports its Python. After that, it needs one new lock file and one new line.
+
+```python title="press/ansible/inventory.py"
+MINIMUM_TARGET_PYTHON = {
+    "ansible-15": (3, 9),
+    "ansible-12": (3, 8),
+    "ansible-9": (2, 7),
+}
+```
+
+## Each Ansible has its own Python
+
+A toolchain is a Python environment outside the one of Press. `press/toolchains/` has a lock file for each, and uv installs it.
+
+| Toolchain | ansible-core | Runs on | Manages servers with |
+| --- | --- | --- | --- |
+| `ansible-9` | 2.16.20 | Python 3.12 | Python 2.7 to 3.7 |
+| `ansible-12` | 2.19.15 | Python 3.13 | Python 3.8 |
+| `ansible-15` | 2.22.1 | Python 3.14 | Python 3.9 and later |
+
+- **When:** `bench install-toolchains` installs all of them. A missing one is installed at first use, and that play waits for it.
+- **Update:** the folder name has a hash of the lock file. A changed lock file gets a new folder, so a running play keeps its old one.
+- **Half installs:** a marker file is written last. Without the marker, the install runs again.
+
+Semgrep, which checks marketplace apps, is the fourth toolchain. Its pins no longer block the pins of Press.
+
+## One play, step by step
+
+**Ping Server on a 24.04 server at 203.0.113.10.** Press starts Ansible, reads one JSON line for each event, and saves it in the same Ansible Play and Ansible Task records as before.
+
+<Walkthrough>
+
+```mermaid
+swimlane-beta LR
+  subgraph job[Press job]
+    start[ping.yml]:::info
+    pick[ansible-15]
+    save[Task]
+    done[Success]:::ok
+  end
+  subgraph process[Ansible process]
+    playbook[playbook]
+    plugin[JSON]
+  end
+  subgraph server[Server]
+    python[3.12]
+    ping[pong]
+  end
+  start --> python --> pick --> playbook --> ping --> plugin --> save --> done
+```
+
+<Step show="start python" title="1. Ask" value="Python 3.12">Press runs one raw command on the server, which needs no Ansible module there.</Step>
+<Step show="python pick" title="2. Pick">3.12 is above 3.9, so Press takes `ansible-15`.</Step>
+<Step show="pick playbook" title="3. Start">Press starts `ansible-playbook` as its own process, with the variables in a file.</Step>
+<Step show="playbook ping" title="4. Run">Ansible runs each task on the server over SSH.</Step>
+<Step show="ping plugin save" title="5. Record">The plugin writes the result to a pipe, and Press saves it while the play still runs.</Step>
+<Step show="save done" title="6. Finish">The last line has the counts. No failure and no unreachable host means Success.</Step>
+
+</Walkthrough>
+
+This is what goes through the pipe, shortened:
+
+```json title="Events of one play"
+{"event": "play_start", "tasks": [{"id": "a1", "role": "ping", "name": "Ping"}]}
+{"event": "task_start", "task_id": "a1"}
+{"event": "result", "status": "Success", "host": "203.0.113.10", "task_id": "a1"}
+{"event": "stats", "hosts": {"203.0.113.10": {"ok": 3, "failures": 0, "unreachable": 0}}}
+```
+
+Three users share this path: playbooks, the Ansible Console and the SSH Access Audit. When their servers need different versions, Press groups the servers and runs one process for each group.
+
+## When a play stops halfway
+
+Ansible Play and Ansible Task are now state machines. Their status moves only along the allowed arrows, and one place changes it.
+
+<Walkthrough>
+
+```mermaid
+stateDiagram-v2
+  [*] --> Pending
+  Pending --> Running: play_start
+  Running --> Success: no failure
+  Running --> Failure: task failed, or Ansible stopped
+  Pending --> Failure: Ansible did not start
+```
+
+<Step show="Pending>Running" title="Start">Press creates all tasks as Pending first, so the play shows how many are left.</Step>
+<Step show="Running>Success" title="Normal end">The counts have no failure and no unreachable host.</Step>
+<Step show="Running>Failure" title="Job timeout">Press stops Ansible and all its workers, then closes the running task and the play as Failure.</Step>
+<Step show="Pending>Failure" title="No start">Ansible ended before the first event. The error of the job has its last 30 lines of output.</Step>
+
+</Walkthrough>
+
+Two more rules protect the server during a play:
+
+- **A record cannot be saved:** Press logs the error and Ansible continues. A database problem must not stop a change halfway.
+- **The Press job is killed:** the next event finds the pipe closed, and Ansible stops itself. Nobody records the play, so it must not change the server further.
+
+## Playbooks for every Ubuntu
+
+The right Ansible is only half of the work. The tasks also had to fit the packages of each Ubuntu. All 176 playbooks pass the syntax check on the three versions.
+
+| What broke | What the playbooks do now |
+| --- | --- |
+| Ubuntu 26.04 has no `apt-key` | Repository keys are files in `/etc/apt/trusted.gpg.d/` |
+| New Ansible refuses a text as a condition | 17 conditions convert the text first, such as `partitioned_disk \| bool` |
+| MariaDB 10.6 has no build from 24.04 | New database servers get MariaDB 11.8 there. Older Ubuntu keeps 10.6 |
+| The pins of the agent do not install on Python 3.12 | From 24.04, uv gives the agent its own Python 3.10 |
+| Docker packages were fixed to 20.04 | From 24.04, Docker comes from the repository of that Ubuntu |
+| 26.04 dropped or renamed packages | `ntpsec` for `ntp`, `libpcre2-dev` for `libpcre3-dev` |
+| Ubuntu names the SSH service `ssh`, not `sshd` | Four roles reload `ssh` |
+
+New virtual machines can also start on a newer Ubuntu. Cluster has a new field, **Ubuntu Version**. An empty field keeps the image of today.
+
+## One code base, two stacks
+
+The same code runs on Python 3.10 with the Frappe fork and on Python 3.14 with Frappe 16 or 17. So the change can merge before production moves.
+
+| Part | How it knows the stack |
+| --- | --- |
+| Dependencies | Two groups in `pyproject.toml`. The Python version picks one |
+| Frappe differences | `press/frappe_compatibility.py`, one small file to delete after the move |
+| CI | Each server test runs on both stacks |
+
+Python 3.14 gets the latest libraries, such as Stripe 17 and PyGithub 2.11. Python 3.10 keeps its old pins, without Ansible and semgrep, which are toolchains now.
+
+## What Frappe 17 changes in the code
+
+Frappe 17 is stricter. Five kinds of code had to change.
+
+### Queries
+
+Frappe 17 refuses an SQL function as text. The query builder has the same functions as objects.
+
+```python title="Before"
+frappe.get_all(
+    "Site App",
+    fields=["app", "count(*) as count"],
+    group_by="app",
+)
+```
+
+```python title="After"
+frappe.qb.get_query(
+    "Site App",
+    fields=["app", Count("*")],
+    group_by="app",
+).run()
+```
+
+### Guest endpoints
+
+An endpoint without login must name its HTTP methods and say what its rate limit is. Most accept GET and POST, and each keeps the rate limit of today.
+
+### User IDs
+
+Frappe 17 gives a new user a random ID. Press uses the ID as the email address in many places. `CustomUser` keeps the email as the ID, and to change the email you rename the user.
+
+### Logs
+
+Error Log, Access Log, Activity Log, Route History and Web Page View move to a SQLite database of the site. Account deletion now also erases the user there, and the log counter reads through Frappe instead of SQL.
+
+### Stripe
+
+Objects of the new Stripe library are no longer a `dict`, and they do not convert to JSON. Press calls `.to_dict()` where the object enters the code, so the rest of the billing code stays the same.
+
+## Watch out
+
+- **After the merge, all plays use the new Ansible**, also on the old stack. Run **Ping Server** on one server of each Ubuntu version first.
+- **The first play waits** when the toolchains are missing. Run `bench install-toolchains` after the pull.
+- **Containers were the test servers.** The mount of the agent volume, auditd and the earlyoom limits still need a real virtual machine. 18.04 ran only a test play.
+- **Frappe 17 has no stable branch yet**, only `develop`. Frappe 16 runs with the same Press code.
+
+## Where to read the code
+
+All files are in `press/`. Read them in this order. Each one has one job.
+
+| File | Job |
+| --- | --- |
+| `runner.py` | Starts a play for one server |
+| `ansible/inventory.py` | Finds the Python of each server and picks the toolchain |
+| `toolchains/__init__.py` | Installs a toolchain |
+| `ansible/playbook_process.py` | Starts, reads and stops the Ansible process |
+| `ansible/plugins/press_events.py` | Runs inside Ansible and writes the events |
+| `ansible/play_recorder.py` | Saves the events in Ansible Play and Ansible Task |
+| `utils/state_machine.py` | Allows only valid status changes |
+| `frappe_compatibility.py` | Holds what differs between the Frappe versions |
+
+<Sources>
+- [Support matrix of ansible-core](https://docs.ansible.com/ansible/latest/reference_appendices/release_and_maintenance.html)
+- [Press on GitHub](https://github.com/frappe/press)
+</Sources>
