@@ -27,7 +27,6 @@ export function lockPage(html, key) {
 <div class="bar">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>
 <input id="key" placeholder="Paste the key" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="error">
-<span class="count"></span>
 <button>Open</button>
 </div>
 <p class="error" id="error" role="alert"></p>
@@ -56,13 +55,11 @@ export function decrypt(data, key) {
 // Runs in the browser. lockPage puts its source text in the page, so it cannot
 // use anything from outside its own body.
 function unlock() {
-  const KEY_LENGTH = 43
   const main = document.querySelector('main')
   const input = document.getElementById('key')
-  const count = document.querySelector('.count')
   const error = document.getElementById('error')
 
-  input.addEventListener('input', () => { showCount(); showError('') })
+  input.addEventListener('input', () => showError(''))
   document.querySelector('form').addEventListener('submit', (event) => { event.preventDefault(); open(keyIn(input.value)) })
   // A new #k= in the address bar of an open tab does not load the page again.
   addEventListener('hashchange', openFromLink)
@@ -81,8 +78,7 @@ function unlock() {
     } catch {
       main.hidden = false
       input.value = key
-      showCount()
-      showError(key.length < KEY_LENGTH ? 'This key is not complete' : 'This key does not open the page')
+      showError('This key does not open the page')
       return
     }
     saveKey(key)
@@ -103,7 +99,6 @@ function unlock() {
   // The reader can paste the key or the full link.
   function keyIn(text) { return text.split('#k=').pop().trim() }
   function bytes(base64) { return Uint8Array.from(atob(base64), (letter) => letter.charCodeAt(0)) }
-  function showCount() { const { length } = keyIn(input.value); count.textContent = length ? `${length} / ${KEY_LENGTH}` : '' }
   function showError(text) { error.textContent = text; input.setAttribute('aria-invalid', Boolean(text)) }
 
   // A link to a heading replaces #k= in the address. The saved key keeps a
@@ -131,12 +126,9 @@ input { flex: 1; min-width: 0; height: 44px; padding: 0; font: 15px/1.5 var(--mo
 input::placeholder { color: var(--muted); opacity: 1; font-family: var(--sans); }
 button { flex: none; height: 44px; padding: 0 20px; font: 560 15px/1 var(--sans); color: var(--bg); background: var(--text); border: 0; border-radius: 22px; cursor: pointer; }
 button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
-.count { flex: none; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.count:empty { display: none; }
 .error { position: absolute; left: 0; right: 0; top: 100%; margin: 12px 0 0; font-size: 14px; font-weight: 560; }
 @media (max-width: 600px) {
   input { font-size: 16px; }
   .bar { padding-left: 16px; gap: 10px; }
-  .bar:has(.count:not(:empty)) svg { display: none; }
 }
 `
