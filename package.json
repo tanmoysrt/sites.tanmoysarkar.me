@@ -2,7 +2,9 @@
   "private": true,
   "scripts": {
     "build:deck": "node scripts/build-deck.mjs",
-    "build:page": "node scripts/build-page.mjs"
+    "build:page": "node scripts/build-page.mjs",
+    "lock": "node scripts/lock-page.mjs",
+    "unlock": "node scripts/unlock-page.mjs"
   },
   "devDependencies": {
     "pele": "1.13.0"
