@@ -9,6 +9,7 @@ A minimal archive for LLM-generated reports, guides, plans, demos, and Marp deck
 - Generated pages: keep editable source, configuration, and source assets in `raw/<section>/<slug>/`, and built files in `<section>/<slug>/`. Commit both. Put the build command in `raw/<section>/<slug>/README.md` when the repo has no build script for that tool.
 - Pages with Pele diagrams: write `raw/<section>/<slug>/index.html` with Mermaid in `<script type="text/mermaid" data-label="...">` blocks, run `npm install` once, then `npm run build:page -- <section> <slug>`.
 - Marp decks: `raw/<section>/<slug>/slides.md`, with optional files in `assets/`. Install Marp CLI globally with `npm install -g @marp-team/marp-cli`, then run `npm run build:deck -- <section> <slug>`.
+- Locked pages: `npm run lock -- <section> <slug> <folder>` encrypts a page and its source into `p/<id>/` and prints the link and the key. `npm run unlock -- <link or key>` gets the source back to change it. Keep the folder outside this repository.
 
 Use lowercase kebab-case slugs. See the [publishing skill](skills/tanmoy-publish/SKILL.md) for content guidance.
 
